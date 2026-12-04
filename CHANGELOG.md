@@ -6,6 +6,15 @@ The project follows [Semantic Versioning](https://semver.org/). While the integr
 
 ## [Unreleased]
 
+## [0.1.0-rc.5] - 2026-12-05
+
+### Fixed
+- Preserve known battery cost basis through short unchanged-counter outages using persisted, coherent fleet baselines. Invalidate conservatively for movement, resets, missing baselines or gaps exceeding five minutes.
+- Keep degraded samples separate from healthy intervals to preserve known profit; prevent SOC empty reconciliation during incomplete metering and reject non-finite sensor values.
+
+### Added
+- Optional battery investment start date (Home Assistant local calendar date), without rewriting ledger history. Empty retains all-time tracking.
+
 ## [0.1.0-rc.4] - 2026-10-27
 
 ### Fixed

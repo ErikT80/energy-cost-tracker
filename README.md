@@ -2,7 +2,7 @@
 
 Energy Cost Tracker is a local-first Home Assistant custom integration for detailed electricity cost accounting. It combines cumulative grid/PV/battery meters with dynamic import/export prices, dated fixed costs and supplier billing periods, and stores the resulting financial history in a dedicated local SQLite ledger.
 
-> **Release candidate: 0.1.0-rc.4.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
+> **Release candidate: 0.1.0-rc.5.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
 
 ## Highlights
 
@@ -82,7 +82,7 @@ The invoice and asset-value accounting are deliberately separated:
 
 Because PV energy stored in the battery enters the battery at its opportunity cost, PV value and battery profit can be added without counting the same value twice.
 
-The sidebar can optionally store one aggregate PV investment amount and one aggregate battery investment amount. ECT shows the ledger-derived value/profit since tracking began as a percentage of those amounts. It intentionally does **not** forecast a payback time.
+The sidebar can optionally store one aggregate PV investment amount and one aggregate battery investment amount. ECT shows the ledger-derived value/profit as a percentage of those amounts. An optional battery investment start date in the sidebar settings limits battery payback tracking to that local calendar date without removing historical ledger rows. It intentionally does **not** forecast a payback time.
 
 ## Average prices and chart lines
 
@@ -169,3 +169,7 @@ Before `v0.1.0`, the maintainer is explicitly validating a real Home Assistant b
 ## License
 
 MIT
+
+### Temporary battery meter outages
+
+Grid-cost tracking continues during battery-only outages. RC5 preserves a known battery cost basis when the complete fleet of cumulative charge/discharge counters returns unchanged within five minutes of the last coherent sample. If movement, a reset, missing baselines or a longer gap prevents reliable attribution, the battery basis becomes unknown and the counters are re-baselined. Outage intervals remain marked incomplete; energy spanning already-accounted grid intervals is not invented or assigned to a later tariff. With valid SOC helpers, an observed empty, non-charging fleet can re-establish the basis. Outage checkpoints survive restart.

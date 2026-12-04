@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "energy_cost_tracker"
 NAME = "Energy Cost Tracker"
-VERSION = "0.1.0-rc.4"
+VERSION = "0.1.0-rc.5"
 CONFIG_ENTRY_VERSION = 2
 CONFIG_ENTRY_MINOR_VERSION = 0
 
@@ -25,6 +25,7 @@ CONF_CURRENCY = "currency"
 # changing them never changes the immutable accounting/source profile.
 CONF_PV_INVESTMENT = "pv_investment"
 CONF_BATTERY_INVESTMENT = "battery_investment"
+CONF_BATTERY_INVESTMENT_START = "battery_investment_start"
 CONF_FIXED_COST_PROFILES = "fixed_cost_profiles"
 CONF_PANEL_ALLOWED_USERS = "panel_allowed_user_ids"
 
