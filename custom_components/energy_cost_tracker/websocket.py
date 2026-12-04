@@ -14,6 +14,7 @@ from .access import async_access_users, async_set_allowed_users, user_can_access
 from .const import (
     CONF_BATTERY_CHARGE_ENERGY,
     CONF_BATTERY_INVESTMENT,
+    CONF_BATTERY_INVESTMENT_START,
     CONF_BATTERY_DISCHARGE_ENERGY,
     CONF_BATTERY_POWER,
     CONF_BATTERY_SOC,
@@ -108,6 +109,7 @@ async def websocket_summary(hass, connection, msg) -> None:
         "has_battery_soc": bool(_entity_ids(runtime.config.get(CONF_BATTERY_SOC))),
         "pv_investment": float(runtime.entry.options.get(CONF_PV_INVESTMENT, 0.0) or 0.0),
         "battery_investment": float(runtime.entry.options.get(CONF_BATTERY_INVESTMENT, 0.0) or 0.0),
+        "battery_investment_start": runtime.entry.options.get(CONF_BATTERY_INVESTMENT_START) or "",
         "fixed_cost_base": {
             "daily": float(runtime.config.get(CONF_FIXED_DAILY, 0.0) or 0.0),
             "monthly": float(runtime.config.get(CONF_FIXED_MONTHLY, 0.0) or 0.0),
@@ -155,6 +157,7 @@ async def websocket_summary(hass, connection, msg) -> None:
         vol.Optional("battery_investment"): vol.All(
             vol.Coerce(float), vol.Range(min=0, max=1_000_000_000)
         ),
+        vol.Optional("battery_investment_start"): str,
     }
 )
 @websocket_api.require_admin
@@ -171,11 +174,25 @@ async def websocket_update_settings(hass, connection, msg) -> None:
         options[CONF_PV_INVESTMENT] = float(msg["pv_investment"])
     if "battery_investment" in msg:
         options[CONF_BATTERY_INVESTMENT] = float(msg["battery_investment"])
+    if "battery_investment_start" in msg:
+        start = msg["battery_investment_start"]
+        if start:
+            try:
+                day = datetime.strptime(start, "%Y-%m-%d").date()
+                if day.isoformat() != start or day > dt_util.now().date():
+                    raise ValueError("Invalid investment start")
+            except ValueError:
+                connection.send_error(msg["id"], "invalid_date", "Use a valid YYYY-MM-DD date, no later than today")
+                return
+            options[CONF_BATTERY_INVESTMENT_START] = start
+        else:
+            options.pop(CONF_BATTERY_INVESTMENT_START, None)
     hass.config_entries.async_update_entry(runtime.entry, options=options)
     await runtime.async_refresh_summary()
     connection.send_result(
         msg["id"],
         {
+            "battery_investment_start": options.get(CONF_BATTERY_INVESTMENT_START) or "",
             "pv_investment": float(options.get(CONF_PV_INVESTMENT, 0.0) or 0.0),
             "battery_investment": float(options.get(CONF_BATTERY_INVESTMENT, 0.0) or 0.0),
         },
@@ -196,6 +213,7 @@ async def websocket_mark_battery_empty(hass, connection, msg) -> None:
     except ValueError as err:
         code = str(err)
         messages = {
+            "accounting_unavailable": "Wait for valid energy sources before confirming empty",
             "soc_configured": "Manual empty confirmation is disabled while SOC helpers are configured",
             "battery_not_configured": "No battery system is configured",
         }

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from .const import (
     CONF_BATTERY_CHARGE_ENERGY,
     CONF_BATTERY_DISCHARGE_ENERGY,
     CONF_BATTERY_EMPTY_SOC,
+    CONF_BATTERY_INVESTMENT_START,
     CONF_BATTERY_SOC,
     CONF_BILLING_MONTH_START_DAY,
     CONF_BILLING_YEAR_START_DAY,
@@ -62,13 +64,15 @@ _LOGGER = logging.getLogger(__name__)
 
 _TARIFF_CHANGE_DEBOUNCE_SECONDS = 0.5
 _POST_LEDGER_BOUNDARY_TARIFF_GRACE_SECONDS = 10.0
+_BATTERY_OUTAGE_MAX_SECONDS = 300.0
 
 
 def _float_state(state) -> float | None:
     if state is None or state.state in {"unknown", "unavailable", "none", ""}:
         return None
     try:
-        return float(state.state)
+        value = float(state.state)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):
         return None
 
@@ -85,7 +89,8 @@ def _energy_kwh(state) -> float | None:
         return None
     try:
         converter = EnergyConverter.converter_factory(unit, UnitOfEnergy.KILO_WATT_HOUR)
-        return float(converter(value))
+        converted = float(converter(value))
+        return converted if math.isfinite(converted) and converted >= 0 else None
     except (TypeError, ValueError):
         return None
 
@@ -134,6 +139,7 @@ class EnergyCostRuntime:
         self._accounting_suspended = False
         self._unavailable_energy_sources: list[str] = []
         self._degraded_battery_sources: set[str] = set()
+        self._battery_outage: dict[str, Any] | None = None
         self._pending = IntervalAccumulator()
         self._ledger_boundary_unsub: Callable[[], None] | None = None
         self._tariff_change_task: asyncio.Task[Any] | None = None
@@ -255,54 +261,126 @@ class EnergyCostRuntime:
             keys.append(f"battery_discharge:{entity_id}")
         return keys
 
+    def _battery_counter_map(self) -> dict[str, str]:
+        return {
+            key: entity
+            for entity in sorted(self._configured_battery_energy_entities())
+            for key in self._battery_source_keys(entity)
+        }
+
     async def _async_load_degraded_battery_sources(self) -> None:
         raw = await self.ledger.async_get_meta("degraded_battery_sources")
         if not raw:
             return
         try:
-            values = json.loads(raw)
-            self._degraded_battery_sources = {
-                str(value) for value in values if str(value) in self._configured_battery_energy_entities()
-            }
-        except (TypeError, ValueError, json.JSONDecodeError):
-            self._degraded_battery_sources = set()
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                self._battery_outage = data
+                self._degraded_battery_sources = set(data["affected"])
+            elif isinstance(data, list) and data:
+                # RC4 persisted only affected IDs, not coherent fleet baselines.
+                self._degraded_battery_sources = set(data)
+                self._battery_outage = {"affected": data, "unsafe": True, "baseline": {}}
+        except (TypeError, ValueError, KeyError):
+            # An unreadable outage checkpoint cannot establish a known inventory.
+            self._battery_outage = {"affected": [], "unsafe": True, "baseline": {}}
+            self.inventory.basis_known = False
 
     async def _async_save_degraded_battery_sources(self) -> None:
         await self.ledger.async_set_meta(
             "degraded_battery_sources",
-            json.dumps(sorted(self._degraded_battery_sources)),
+            json.dumps(self._battery_outage if self._battery_outage is not None else []),
         )
 
-    async def _async_rebaseline_recovered_battery_sources(
-        self, now: datetime, currently_unavailable: set[str]
-    ) -> None:
-        recovered = sorted(self._degraded_battery_sources - currently_unavailable)
-        if not recovered:
-            return
-        changed = False
-        for entity_id in recovered:
-            value = _energy_kwh(self.hass.states.get(entity_id))
-            if value is None:
-                continue
-            for source_key in self._battery_source_keys(entity_id):
-                await self.ledger.async_rebaseline_source(
-                    source_key, entity_id, value, _utc_iso(now), "source_recovered_rebaseline"
-                )
-            self._degraded_battery_sources.discard(entity_id)
-            changed = True
-        if changed:
-            await self._async_save_degraded_battery_sources()
+    async def _async_invalidate_battery_basis(self) -> None:
+        self.inventory.basis_known = False
+        await self._async_save_inventory()
 
-    async def _async_advance_available_battery_sources(
-        self, now: datetime, currently_unavailable: set[str]
-    ) -> None:
-        """Advance readable battery counters while asset accounting is degraded."""
-        for entity_id in _entity_ids(self.config.get(CONF_BATTERY_CHARGE_ENERGY)):
-            if entity_id not in currently_unavailable:
-                await self._source_delta(f"battery_charge:{entity_id}", entity_id, now)
-        for entity_id in _entity_ids(self.config.get(CONF_BATTERY_DISCHARGE_ENERGY)):
-            if entity_id not in currently_unavailable:
-                await self._source_delta(f"battery_discharge:{entity_id}", entity_id, now)
+    async def _async_update_battery_outage(
+        self, now: datetime, unavailable: set[str], critical: bool
+    ) -> bool:
+        """Freeze fleet counters during a gap; resume only from defensible baselines.
+
+        Grid rows continue independently. A recovered nonzero delta cannot be
+        allocated across already-accounted grid intervals, even at one tariff.
+        Never assign that delta to the first healthy sample.
+        """
+        mapping = self._battery_counter_map()
+        if self._battery_outage is None and not unavailable:
+            return False
+
+        if self._battery_outage is None:
+            rows = {r["source_key"]: r for r in await self.ledger.async_source_states()}
+            last_tick = await self.ledger.async_get_meta("last_tick")
+            baseline = {}
+            for key, entity in mapping.items():
+                row = rows.get(key)
+                if (row is not None and row["entity_id"] == entity
+                        and row["last_ts"] == last_tick
+                        and math.isfinite(float(row["last_value"]))):
+                    baseline[key] = float(row["last_value"])
+            self._battery_outage = {
+                "started": last_tick,
+                "baseline": baseline,
+                "affected": sorted(unavailable),
+                "unsafe": not mapping or set(baseline) != set(mapping),
+            }
+            # Do not let an incomplete sample erase known monetary sums in an
+            # otherwise healthy pending quarter.
+            await self._async_save_degraded_battery_sources()
+            await self._async_flush_pending()
+
+        outage = self._battery_outage
+        baseline = outage.get("baseline", {})
+        affected = set(outage.get("affected", [])) | unavailable
+        self._degraded_battery_sources = affected
+        unsafe = bool(outage.get("unsafe", True))
+        try:
+            started = datetime.fromisoformat(outage["started"])
+            elapsed = (now - started).total_seconds()
+            unsafe |= not 0 <= elapsed <= _BATTERY_OUTAGE_MAX_SECONDS
+            unsafe |= set(baseline) != set(mapping)
+        except (TypeError, ValueError, KeyError):
+            unsafe = True
+
+        # Inspect *every* readable charge and discharge counter, including the
+        # other battery. Latch observed movement/reset even if later readings
+        # happen to return to the original value.
+        readings = {
+            key: _energy_kwh(self.hass.states.get(entity))
+            for key, entity in mapping.items()
+        }
+        for key, value in readings.items():
+            if value is not None and value != baseline.get(key):
+                unsafe = True
+        outage["affected"] = sorted(affected)
+        outage["unsafe"] = unsafe
+        await self._async_save_degraded_battery_sources()
+        if unsafe and self.inventory.basis_known:
+            await self._async_invalidate_battery_basis()
+
+        if unavailable or critical or any(v is None for v in readings.values()):
+            return True
+
+        # Close degraded intervals separately from healthy samples. Persist an
+        # invalid basis before advancing counters, so a restart is conservative.
+        await self._async_flush_pending()
+        if unsafe:
+            await self._async_invalidate_battery_basis()
+            for key, entity in mapping.items():
+                await self.ledger.async_rebaseline_source(
+                    key, entity, readings[key], _utc_iso(now), "source_recovered_rebaseline"
+                )
+        else:
+            await self.ledger.async_add_event(
+                _utc_iso(now), "battery_outage_no_movement", "battery_inventory",
+                {"sources": sorted(affected), "basis_known": self.inventory.basis_known},
+            )
+        self._battery_outage = None
+        self._degraded_battery_sources.clear()
+        await self._async_save_degraded_battery_sources()
+        # The unsafe recovery sample itself still spans an unknown battery gap.
+        return unsafe
 
     def _all_configured_entities(self) -> list[str]:
         single_keys = (
@@ -494,7 +572,7 @@ class EnergyCostRuntime:
             "import_price": current_prices.import_price,
             "export_price": current_prices.export_price,
             "accounting_suspended": self._accounting_suspended,
-            "accounting_degraded": bool(self._degraded_battery_sources),
+            "accounting_degraded": self._battery_outage is not None,
             "unavailable_energy_sources": list(self._unavailable_energy_sources),
             "degraded_battery_sources": sorted(self._degraded_battery_sources),
         }
@@ -633,12 +711,9 @@ class EnergyCostRuntime:
             unavailable_battery = set(degraded_battery)
             self._accounting_suspended = bool(critical_unavailable)
 
-            # Remember battery outages even when a critical grid/PV source also
-            # forces a hard pause. This guarantees a safe re-baseline after recovery.
-            previous_degraded = set(self._degraded_battery_sources)
-            self._degraded_battery_sources.update(unavailable_battery)
-            if self._degraded_battery_sources != previous_degraded:
-                await self._async_save_degraded_battery_sources()
+            battery_degraded = await self._async_update_battery_outage(
+                now, unavailable_battery, bool(critical_unavailable)
+            )
 
             if critical_unavailable:
                 # Grid/PV cumulative sources still define the coherent energy frame.
@@ -652,11 +727,6 @@ class EnergyCostRuntime:
                     for listener in list(self._listeners):
                         listener()
                 return
-
-            # A recovered battery counter must start a fresh segment. Otherwise its
-            # cumulative delta would include the whole unavailable period and would
-            # be falsely booked into the first healthy accounting sample.
-            await self._async_rebaseline_recovered_battery_sources(now, unavailable_battery)
 
             last_tick_raw = await self.ledger.async_get_meta("last_tick")
             if last_tick_raw is None:
@@ -680,14 +750,10 @@ class EnergyCostRuntime:
             gi, q_gi = await self._source_delta("grid_import", self.config.get(CONF_GRID_IMPORT_ENERGY), now)
             ge, q_ge = await self._source_delta("grid_export", self.config.get(CONF_GRID_EXPORT_ENERGY), now)
             pv, q_pv = await self._multi_source_delta("pv", _entity_ids(self.config.get(CONF_PV_ENERGY)), now)
-            battery_degraded = bool(unavailable_battery)
             if battery_degraded:
-                # Keep readable battery baselines current, but do not use a partial
-                # fleet measurement for allocation or inventory accounting.
-                await self._async_advance_available_battery_sources(now, unavailable_battery)
+                # All fleet counters stay frozen until coherent recovery.
                 bc, bd = 0.0, 0.0
                 q_bc, q_bd = [QUALITY_ESTIMATED], [QUALITY_ESTIMATED]
-                self.inventory.basis_known = False
             else:
                 bc, q_bc = await self._multi_source_delta(
                     "battery_charge", _entity_ids(self.config.get(CONF_BATTERY_CHARGE_ENERGY)), now
@@ -734,7 +800,7 @@ class EnergyCostRuntime:
                 soc <= float(self.config.get(CONF_BATTERY_EMPTY_SOC, 5.0)) for soc in soc_values
             )
             loss_cost = 0.0
-            if all_batteries_empty and bc <= 1e-6:
+            if not battery_degraded and all_batteries_empty and bc <= 1e-6:
                 if self.inventory.energy_kwh > 1e-6:
                     basis_was_known = self.inventory.basis_known
                     stranded = self.inventory.mark_empty()
@@ -820,7 +886,7 @@ class EnergyCostRuntime:
             self._pending.add(sample_row)
             await self._async_save_pending()
 
-            should_flush = force_flush
+            should_flush = force_flush or (battery_degraded and self._battery_outage is None)
             if boundary is not None and not self._pending.empty:
                 try:
                     pending_start = datetime.fromisoformat(str(self._pending.start_ts))
@@ -919,6 +985,8 @@ class EnergyCostRuntime:
         await self.async_process_tick()
 
         async with self._process_lock:
+            if self._accounting_suspended or self._battery_outage is not None:
+                raise ValueError("accounting_unavailable")
             if self.inventory.basis_known:
                 return {"changed": False, "basis_known": True}
 
@@ -1068,6 +1136,18 @@ class EnergyCostRuntime:
         summaries["total"] = await self.ledger.async_period_summary(
             None, None, self.pending_ledger_row
         )
+        investment_start = self.entry.options.get(CONF_BATTERY_INVESTMENT_START)
+        if investment_start:
+            try:
+                day = datetime.strptime(investment_start, "%Y-%m-%d")
+                tz = dt_util.get_time_zone(self.hass.config.time_zone) or timezone.utc
+                start = day.replace(tzinfo=tz)
+                summaries["battery_investment"] = await self.ledger.async_period_summary(
+                    _utc_iso(start), None, self.pending_ledger_row
+                )
+                summaries["battery_investment"]["period_start"] = start.isoformat()
+            except (TypeError, ValueError):
+                _LOGGER.warning("Invalid battery investment start date: %r", investment_start)
         self.summary = {
             "periods": summaries,
             "battery_inventory": {

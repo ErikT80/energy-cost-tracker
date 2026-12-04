@@ -67,3 +67,10 @@ def test_frontend_surfaces_accounting_suspension_and_battery_degradation():
     assert "live.accounting_degraded" in js
     assert "degraded_battery_sources" in js
     assert "unavailable_energy_sources" in js
+
+
+def test_battery_investment_start_is_optional_and_scopes_only_payback():
+    js = (INTEGRATION / "frontend" / "energy-cost-tracker-panel.js").read_text()
+    assert 'id="batteryInvestmentStart"' in js
+    assert 'payload.battery_investment_start' in js
+    assert 'this.period("battery_investment") : this.period("total")' in js
