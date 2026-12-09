@@ -800,14 +800,20 @@ class EnergyCostRuntime:
                 soc <= float(self.config.get(CONF_BATTERY_EMPTY_SOC, 5.0)) for soc in soc_values
             )
             loss_cost = 0.0
+            empty_reconciled = False
             if not battery_degraded and all_batteries_empty and bc <= 1e-6:
-                if self.inventory.energy_kwh > 1e-6:
+                empty_reconciled = (
+                    not self.inventory.basis_known or self.inventory.energy_kwh > 1e-6
+                    or abs(self.inventory.cost_basis) > 1e-8
+                )
+                if empty_reconciled:
                     basis_was_known = self.inventory.basis_known
                     stranded = self.inventory.mark_empty()
                     if basis_was_known:
                         loss_cost = stranded
-                else:
-                    self.inventory.basis_known = True
+                    # The end of this sample is a real empty checkpoint. Keep
+                    # it separate from later charging or an earlier mixed row.
+                    await self._async_flush_pending()
 
             import_price_needed = any(
                 value > 1e-9
@@ -837,6 +843,8 @@ class EnergyCostRuntime:
             notes = []
             if battery_degraded:
                 notes.append("battery_energy_unavailable")
+            if empty_reconciled:
+                notes.append("battery_empty_reconciled")
             if bc > 1e-9 and bd > 1e-9:
                 notes.append("simultaneous_battery_charge_discharge")
                 if quality == QUALITY_EXACT:
@@ -886,7 +894,7 @@ class EnergyCostRuntime:
             self._pending.add(sample_row)
             await self._async_save_pending()
 
-            should_flush = force_flush or (battery_degraded and self._battery_outage is None)
+            should_flush = force_flush or empty_reconciled or (battery_degraded and self._battery_outage is None)
             if boundary is not None and not self._pending.empty:
                 try:
                     pending_start = datetime.fromisoformat(str(self._pending.start_ts))
@@ -965,6 +973,78 @@ class EnergyCostRuntime:
                 }
             ),
         )
+
+    async def async_repair_battery_basis(
+        self, start_date: str, energy: float, price: float, apply: bool,
+        preview_token: str = "",
+    ) -> dict[str, Any]:
+        """Admin-requested, auditable historical replay or current inventory seed."""
+        if not all(_entity_ids(self.config.get(key)) for key in (
+            CONF_BATTERY_CHARGE_ENERGY, CONF_BATTERY_DISCHARGE_ENERGY
+        )):
+            raise ValueError("battery_not_configured")
+        if not math.isfinite(energy) or not 0 <= energy <= 1_000_000:
+            raise ValueError("invalid_opening_inventory")
+        if not math.isfinite(price) or not -100 <= price <= 100:
+            raise ValueError("invalid_opening_price")
+        start_ts = None
+        if start_date:
+            try:
+                day = datetime.strptime(start_date, "%Y-%m-%d")
+                if day.date().isoformat() != start_date:
+                    raise ValueError("invalid_date")
+                tz = dt_util.get_time_zone(self.hass.config.time_zone) or timezone.utc
+                start_ts = _utc_iso(day.replace(tzinfo=tz))
+            except (TypeError, ValueError):
+                raise ValueError("invalid_date") from None
+
+        # Capture a fresh coherent sample before taking the process lock.
+        if self._backup_in_progress:
+            raise ValueError("accounting_unavailable")
+        await self.async_process_tick(force_flush=True)
+        async with self._process_lock:
+            if (self._backup_in_progress or self._accounting_suspended
+                    or self._battery_outage is not None
+                    or self._unavailable_configured_energy_sources()):
+                raise ValueError("accounting_unavailable")
+            last_tick = await self.ledger.async_get_meta("last_tick")
+            if not last_tick or not 0 <= (
+                dt_util.utcnow() - datetime.fromisoformat(last_tick)
+            ).total_seconds() <= ACCOUNTING_INTERVAL_SECONDS * 2:
+                raise ValueError("no_recent_meter_baseline")
+            mapping = self._battery_counter_map()
+            source_rows = {row["source_key"]: row for row in await self.ledger.async_source_states()}
+            if any(
+                key not in source_rows or source_rows[key]["entity_id"] != entity
+                or source_rows[key]["last_ts"] != last_tick
+                or source_rows[key]["last_value"] != _energy_kwh(self.hass.states.get(entity))
+                for key, entity in mapping.items()
+            ):
+                raise ValueError("no_recent_meter_baseline")
+            # Refuse to apply a stale preview if any meter or inventory moved.
+            # Do not include timestamps: idle meters may be sampled again.
+            snapshot = {
+                "start": start_ts, "energy": energy, "price": price,
+                "inventory": [self.inventory.energy_kwh, self.inventory.cost_basis, self.inventory.basis_known],
+                "meters": {
+                    key: [entity, source_rows[key]["last_value"], source_rows[key]["segment"],
+                          source_rows[key]["reset_count"]]
+                    for key, entity in mapping.items()
+                },
+            }
+            token = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+            if apply and token != preview_token:
+                raise ValueError("preview_changed")
+            await self._async_flush_pending()
+            await self._async_save_inventory()
+            result = await self.ledger.async_repair_battery_basis(
+                start_ts, energy, price, apply, allow_live_seed=True
+            )
+            result["preview_token"] = token
+            if apply:
+                await self._async_load_inventory()
+        await self.async_refresh_summary()
+        return result
 
     async def async_mark_battery_empty(self) -> dict[str, Any]:
         """Resolve an unknown initial battery inventory after user-confirmed empty state.

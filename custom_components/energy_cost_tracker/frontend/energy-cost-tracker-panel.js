@@ -43,6 +43,10 @@ class EnergyCostTrackerPanel extends HTMLElement {
     this._investmentStatus = "";
     this._batteryEmptySaving = false;
     this._batteryEmptyStatus = "";
+    this._basisDraft = { date: null, energy: "", price: "0" };
+    this._basisPreview = null;
+    this._basisBusy = false;
+    this._basisError = false;
     this._fixedCostDraft = { effective_from: "", daily: null, monthly: null, annual: null, annual_rebate: null };
     this._fixedCostEditing = null;
     this._fixedCostSaving = false;
@@ -876,6 +880,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
         <div class="settingsActions"><button id="saveInvestments" class="primaryAction" ${this._investmentSaving ? "disabled" : ""}>${this._investmentSaving ? this.tr("Opslaan…", "Saving…") : this.tr("Opslaan", "Save")}</button>${this._investmentStatus ? `<span class="settingsStatus">${this._investmentStatus}</span>` : ""}</div>
       </div>` : ""}
       ${this.renderBatteryBasisSettings()}
+      ${this.renderBatteryInitialization()}
     </div>`;
   }
 
@@ -892,6 +897,62 @@ class EnergyCostTrackerPanel extends HTMLElement {
       <div class="settingsStatus">${this.tr("De beginvoorraad van de batterij is nog onbekend. Gebruik deze actie alleen wanneer alle gekoppelde batterijen daadwerkelijk leeg zijn.", "The battery's initial inventory is still unknown. Use this action only when all connected batteries are physically empty.")}</div>
       <div class="settingsActions"><button id="markBatteryEmpty" class="warningAction" ${this._batteryEmptySaving ? "disabled" : ""}>${this._batteryEmptySaving ? this.tr("Bezig…", "Working…") : this.tr("Batterij is nu leeg", "Battery is empty now")}</button>${this._batteryEmptyStatus ? `<span class="settingsStatus">${this._batteryEmptyStatus}</span>` : ""}</div>
     </div>`;
+  }
+
+  renderBatteryInitialization() {
+    if (!this.hasBattery() || !this.isAdmin()) return "";
+    const cfg = this._summary?.config || {};
+    const d = this._basisDraft;
+    if (d.date === null) d.date = cfg.battery_investment_start || "";
+    const p = this._basisPreview;
+    const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d.date || "") ? d.date : "";
+    const numeric = v => v !== "" && Number.isFinite(Number(v)) ? Number(v) : "";
+    const canPreview = d.energy !== "" && d.price !== "" && Number.isFinite(Number(d.energy)) &&
+      Number(d.energy) >= 0 && Number.isFinite(Number(d.price));
+    return `<div class="settingsGroup batteryBasisSettings"><div class="settingsTitle">${this.tr("Batterijboekhouding initialiseren", "Initialize battery accounting")}</div>
+      <div class="settingsStatus">${this.tr("Kies een historische startdatum (00:00 in Home Assistant) of laat de datum leeg voor de huidige voorraad. Geef de totale bruikbare beginvoorraad op, niet de nominale capaciteit. Gratis beginvoorraad: prijs 0. Alle latere laadkosten blijven meetellen.", "Choose a historical start date (00:00 in Home Assistant) or leave it empty for current stock. Enter total usable opening stock, not nominal capacity. Free opening stock: price 0. All later charge costs still count.")}</div>
+      <div class="investmentFields">
+        <label><span>${this.tr("Startdatum (leeg = nu)", "Start date (empty = now)")}</span><input type="date" data-basis-field="date" value="${validDate}"></label>
+        <label><span>${this.tr("Bruikbare beginvoorraad (kWh)", "Usable opening stock (kWh)")}</span><input type="number" min="0" step="0.001" data-basis-field="energy" value="${numeric(d.energy)}"></label>
+        <label><span>${this.tr("Oorspronkelijke prijs per kWh", "Original price per kWh")}</span><input type="number" step="0.00001" data-basis-field="price" value="${numeric(d.price)}"></label>
+      </div>
+      <div class="settingsStatus">${this.tr("Herberekening vult alleen onbekende winst in waar de energiestromen en kosten aantoonbaar beschikbaar zijn. Meetgaten blijven onvolledig. Een bekende actuele voorraad wordt niet overschreven.", "Replay fills unknown profit only where measured flows and costs are available. Metering gaps remain incomplete. A known current inventory is not overwritten.")}</div>
+      ${this._basisError ? `<div class="settingsStatus">${this.tr("Actie niet mogelijk of metingen zijn gewijzigd sinds de preview. Controleer datum, voorraad en energiesensoren en maak een nieuwe preview. Initialisatie vanaf nu vereist een onbekende actuele basis.", "Action unavailable or measurements changed since preview. Check date, stock and energy sensors, then preview again. Current initialization requires an unknown current basis.")}</div>` : ""}
+      ${p ? `<div class="settingsStatus">${p.applied ? this.tr("Toegepast", "Applied") : this.tr("Preview", "Preview")} · ${this.tr("Herstelde intervallen", "Repairable intervals")}: ${Number(p.repaired_intervals || 0)} · ${this.tr("Onvolledig", "Unresolved")}: ${Number(p.unresolved_intervals || 0)} · ${this.tr("Actuele voorraad initialiseren", "Initialize current stock")}: ${p.live_inventory_initialized ? this.tr("Ja", "Yes") : this.tr("Nee", "No")}${p.remaining_energy_kwh != null ? ` · ${this.tr("Berekende eindvoorraad", "Calculated ending stock")}: ${this.num(p.remaining_energy_kwh,3)} kWh / ${this.money(p.remaining_cost_basis)}` : ""}${p.first_blocker ? ` · ${this.tr("Eerste blokkade", "First blocker")}: ${String(p.first_blocker.reason || "").replace(/[^a-z_]/g, "")}` : ""}</div>` : ""}
+      <div class="settingsActions"><button id="previewBatteryBasis" class="primaryAction" ${!canPreview || this._basisBusy ? "disabled" : ""}>${this.tr("Preview", "Preview")}</button><button id="applyBatteryBasis" class="warningAction" ${!p || p.applied || this._basisBusy || (!p.repaired_intervals && !p.live_inventory_initialized) ? "disabled" : ""}>${this.tr("Initialisatie toepassen", "Apply initialization")}</button></div>
+    </div>`;
+  }
+
+  async initializeBatteryBasis(apply) {
+    if (!this._hass || !this.isAdmin() || this._basisBusy) return;
+    if (apply && (!this._basisPreview || this._basisPreview.applied || !window.confirm(this.tr(
+      "Bevestig de opgegeven beginvoorraad en prijs en controleer de berekende eindvoorraad in de preview. Alleen ontbrekende batterijwinst wordt herberekend; meetgegevens blijven behouden.",
+      "Confirm the opening stock and price and verify the calculated ending stock in the preview. Only unknown battery profit is reconstructed; measurements are preserved."
+    )))) return;
+    const d = this._basisDraft;
+    if (d.energy === "" || d.price === "") return;
+    this._basisBusy = true;
+    this._basisError = false;
+    this.render();
+    try {
+      this._basisPreview = await this._hass.callWS({
+        type: "energy_cost_tracker/battery/initialize",
+        start_date: d.date || "", energy_kwh: Number(d.energy),
+        price_per_kwh: Number(d.price), apply,
+        preview_token: this._basisPreview?.preview_token || ""
+      });
+      if (apply) {
+        this._summary = await this._hass.callWS({type: "energy_cost_tracker/summary"});
+        this.updateLivePricesFromHass();
+        this._history = null;
+        await this.loadSummary();
+      }
+    } catch (err) {
+      this._basisPreview = null;
+      this._basisError = true;
+    }
+    this._basisBusy = false;
+    this.render();
   }
 
   async markBatteryEmpty() {
@@ -1811,6 +1872,19 @@ class EnergyCostTrackerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-fixed-edit]").forEach(el => el.addEventListener("click", () => this.editFixedCost(el.dataset.fixedEdit)));
     this.shadowRoot.querySelectorAll("[data-fixed-delete]").forEach(el => el.addEventListener("click", () => this.deleteFixedCost(el.dataset.fixedDelete)));
     this.shadowRoot.querySelector("#markBatteryEmpty")?.addEventListener("click", () => this.markBatteryEmpty());
+    this.shadowRoot.querySelectorAll("[data-basis-field]").forEach(el => el.addEventListener("input", () => {
+      this._basisDraft[el.dataset.basisField] = el.value;
+      this._basisPreview = null;
+      this._basisError = false;
+      const apply = this.shadowRoot.querySelector("#applyBatteryBasis");
+      if (apply) apply.disabled = true;
+      const preview = this.shadowRoot.querySelector("#previewBatteryBasis");
+      if (preview) preview.disabled = this._basisBusy || this._basisDraft.energy === "" || this._basisDraft.price === "" ||
+        !Number.isFinite(Number(this._basisDraft.energy)) || Number(this._basisDraft.energy) < 0 ||
+        !Number.isFinite(Number(this._basisDraft.price));
+    }));
+    this.shadowRoot.querySelector("#previewBatteryBasis")?.addEventListener("click", () => this.initializeBatteryBasis(false));
+    this.shadowRoot.querySelector("#applyBatteryBasis")?.addEventListener("click", () => this.initializeBatteryBasis(true));
     this.bindChartInteractions();
   }
 }

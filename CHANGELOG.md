@@ -6,6 +6,17 @@ The project follows [Semantic Versioning](https://semver.org/). While the integr
 
 ## [Unreleased]
 
+## [0.1.0-rc.6] - 2026-12-09
+
+### Added
+- Admin-only battery accounting initialization with user-confirmed usable opening stock and original price, including a zero-cost commissioning stock.
+- Historical preview/replay of recoverable unknown battery profit using stored measurements and valuations, transactional audit of original derived values, and unchanged-measurement preview validation.
+- Explicit healthy SOC-empty ledger checkpoints to support future replay after incomplete periods.
+
+### Safety
+- Do not overwrite known current inventory or known historical profit. Missing meter deltas, ambiguous historical allocation and unavailable intervals remain incomplete; no synthetic energy or Recorder backfill.
+- Battery investment date remains separate. Grid, PV, tariff and invoice measurements/values are not modified by battery repair.
+
 ## [0.1.0-rc.5] - 2026-12-05
 
 ### Fixed

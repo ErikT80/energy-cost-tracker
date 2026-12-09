@@ -2,7 +2,7 @@
 
 Energy Cost Tracker is a local-first Home Assistant custom integration for detailed electricity cost accounting. It combines cumulative grid/PV/battery meters with dynamic import/export prices, dated fixed costs and supplier billing periods, and stores the resulting financial history in a dedicated local SQLite ledger.
 
-> **Release candidate: 0.1.0-rc.5.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
+> **Release candidate: 0.1.0-rc.6.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
 
 ## Highlights
 
@@ -173,3 +173,15 @@ MIT
 ### Temporary battery meter outages
 
 Grid-cost tracking continues during battery-only outages. RC5 preserves a known battery cost basis when the complete fleet of cumulative charge/discharge counters returns unchanged within five minutes of the last coherent sample. If movement, a reset, missing baselines or a longer gap prevents reliable attribution, the battery basis becomes unknown and the counters are re-baselined. Outage intervals remain marked incomplete; energy spanning already-accounted grid intervals is not invented or assigned to a later tariff. With valid SOC helpers, an observed empty, non-charging fleet can re-establish the basis. Outage checkpoints survive restart.
+
+
+### Initialize battery accounting
+
+In **Settings → Initialize battery accounting** (administrator only), enter the combined usable opening stock in kWh and its original price per kWh. A price of zero is appropriate only for stock explicitly treated as free on commissioning. Later measured charge costs are always included. The amount is not nominal battery capacity, and it excludes any unusable reserve.
+
+- Leave the date empty to initialize an unknown current inventory. Enter the actual currently usable stock and its cost, not the commissioning stock. A known current basis cannot be overwritten.
+- Select a local calendar date to preview a reconstruction from that day's midnight. Only previously unknown profit is repaired, using measured ledger charge/discharge quantities and existing financial valuations, not today's tariffs. The replay stops propagating a known basis at missing, estimated, contradictory or mixed-direction intervals; newly recorded, explicitly verified empty checkpoints permit recovery. Existing known valuations are preserved.
+- Check the preview, especially remaining stock/cost, unresolved intervals and the first blocker. Applying requires unchanged battery meter and inventory snapshots. Raw measurements, grid/PV values and tariffs are unchanged, and original derived values of repaired rows are retained in a database audit table with an event. Back up before applying.
+- Old ledger gaps (including energy discarded during RC4 counter re-baselines) cannot be recovered from ECT's interval rows alone. No automatic Home Assistant Recorder backfill is performed. Earlier releases also did not record every empty checkpoint. Historical reconstruction is conservative, not a guarantee of full recovery. When a replay cannot establish the live basis, wait for a valid empty SOC observation or explicitly initialize the real current inventory.
+
+The investment start date remains an independent display filter. Initializing accounting does not change it.
