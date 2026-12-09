@@ -146,3 +146,39 @@ def test_dst_local_day(date, quarters):
     assert len(rows) == quarters
     assert len({row["local_day"] for row in rows}) == 1
     assert rows[-1]["end_ts"] == end
+
+
+def test_flow_attribution_with_equal_tariffs_and_mixed_sources():
+    data = history(
+        c1=[(START, 0), (START+60, 2)],
+        pv=[(START, 0), (START+60, 1)],
+        gi=[(START, 0), (START+60, 1)],
+        d1=[(START, 0), (START+120, 1)],
+        ge=[(START, 0), (START+120, 0.4)],
+        ip=[(START, 0.25)], ep=[(START, 0.25)],
+    )
+    row = reconstruct(START, END, data, PROFILE)[0]
+    assert row["charge_from_solar_kwh"] == pytest.approx(1)
+    assert row["charge_from_grid_kwh"] == pytest.approx(1)
+    assert row["discharge_to_home_kwh"] == pytest.approx(0.6)
+    assert row["discharge_to_grid_kwh"] == pytest.approx(0.4)
+    assert row["charge_cost"] == pytest.approx(0.5)
+    assert row["discharge_value"] == pytest.approx(0.25)
+    for field in ("charge_from_solar_kwh","charge_from_grid_kwh",
+                  "discharge_to_home_kwh","discharge_to_grid_kwh"):
+        assert row["missing_" + field] == 0
+
+
+def test_equal_tariff_keeps_finances_known_when_source_attribution_missing():
+    data = history(c1=[(START,0),(START+60,1)],
+                   d1=[(START,0),(START+120,2)],
+                   ip=[(START,.25)],ep=[(START,.25)])
+    data.pop("gi")
+    row = reconstruct(START, END, data, PROFILE)[0]
+    assert row["charge_cost"] == pytest.approx(.25)
+    assert row["discharge_value"] == pytest.approx(.5)
+    assert row["missing_charge_cost"] == row["missing_discharge_value"] == 0
+    assert row["missing_charge_from_solar_kwh"] == 1
+    assert row["missing_charge_from_grid_kwh"] == 1
+    assert row["missing_discharge_to_home_kwh"] == 1
+    assert row["missing_discharge_to_grid_kwh"] == 1

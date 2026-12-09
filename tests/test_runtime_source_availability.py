@@ -368,3 +368,27 @@ def test_recorder_adapter_reads_exact_boundary_and_normalizes_units(monkeypatch)
     assert [row["charge_kwh"] for row in rows] == pytest.approx([1.0, 1.0])
     assert [row["charge_cost"] for row in rows] == pytest.approx([0.25, 0.25])
     assert all(not row["missing_charge_cost"] for row in rows)
+
+
+
+def test_chart_preserves_legacy_fields_and_exposes_ac_projection(tmp_path):
+    runtime, states, start = _live_runtime(tmp_path)
+    profile = {"id":"p1","start_ts":1796338800,"start_date":"2026-12-04","timezone":"Europe/Amsterdam"}
+    runtime.ledger._activate_cashflow_profile(profile)
+    runtime.ledger._append_cashflow(profile,[{
+        "start_ts":profile["start_ts"],"end_ts":profile["start_ts"]+900,
+        "local_day":"2026-12-04","samples":15,"charge_kwh":1.0,"discharge_kwh":.5,
+        "charge_cost":.2,"discharge_value":.3,"missing_charge_kwh":0,"missing_discharge_kwh":0,
+        "missing_charge_cost":0,"missing_discharge_value":0,
+    }])
+    async def scenario():
+        await runtime.cashflow.async_load()
+        a = datetime.fromtimestamp(profile["start_ts"],timezone.utc).isoformat()
+        b = datetime.fromtimestamp(profile["start_ts"]+900,timezone.utc).isoformat()
+        legacy = await runtime.ledger.async_chart_series(a,b,"quarter","Europe/Amsterdam",runtime.pending_ledger_row)
+        chart = await runtime.async_chart_series(a,b,"quarter","Europe/Amsterdam")
+        assert chart["rows"] == legacy["rows"]
+        assert chart["averages"] == legacy["averages"]
+        assert chart["ac_cashflow"]["profile_id"] == "p1"
+        assert chart["ac_cashflow"]["rows"][0]["net_return"] == pytest.approx(.1)
+    asyncio.run(scenario())

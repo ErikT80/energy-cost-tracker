@@ -1190,7 +1190,7 @@ def test_ac_cashflow_schema_migration_preserves_existing_ledger(tmp_path):
         conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
     ledger._initialize()
     assert _basis_rows(ledger) == original
-    assert ledger._get_meta("schema_version") == "3"
+    assert ledger._get_meta("schema_version") == "4"
     assert ledger._cashflow_profile() is None
 
 
@@ -1242,3 +1242,92 @@ def test_ac_summary_unrecorded_does_not_appear_as_zero(tmp_path):
     assert summary["charge_cost"] is None
     assert summary["net_return"] is None
     assert not summary["complete"]
+
+
+def _flow_fields():
+    return {
+        "charge_from_solar_kwh": .4, "charge_from_grid_kwh": .6,
+        "discharge_to_home_kwh": .2, "discharge_to_grid_kwh": .3,
+        **{"missing_"+f:0 for f in mod.AC_FLOW_FIELDS},
+    }
+
+
+def test_rc7_upgrade_and_backfill_do_not_reprice_or_double_count(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    profile = {"id":"p1","start_ts":1796338800}
+    start = profile["start_ts"]
+    ledger._activate_cashflow_profile(profile)
+    ledger._append_cashflow(profile, [_cashflow_test_row(start)])
+    with ledger._connection() as conn:
+        for field in mod.AC_FLOW_FIELDS:
+            conn.execute(f"ALTER TABLE battery_cashflow DROP COLUMN {field}")
+            conn.execute(f"ALTER TABLE battery_cashflow DROP COLUMN missing_{field}")
+        conn.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
+    ledger._initialize()
+    before = ledger._cashflow_summary(profile,"2026-12-04","2026-12-01")
+    assert before["flow_backfill_pending"] == 1
+    assert before["total"]["charge_from_solar_kwh"] is None
+    rebuilt = _cashflow_test_row(start, charge_cost=999, discharge_value=888, **_flow_fields())
+    ledger._backfill_cashflow_flows(profile,[rebuilt])
+    ledger._backfill_cashflow_flows(profile,[rebuilt])
+    after = ledger._cashflow_summary(profile,"2026-12-04","2026-12-01")
+    assert after["flow_backfill_pending"] == 0
+    assert after["total"]["flows_complete"]
+    assert after["total"]["charge_from_solar_kwh"] == pytest.approx(.4)
+    assert after["total"]["net_return"] == before["total"]["net_return"]
+    assert after["total"]["charge_cost"] == before["total"]["charge_cost"]
+    assert after["total"]["discharge_value"] == before["total"]["discharge_value"]
+    assert ledger._cashflow_cursor(profile) == start + 900
+
+
+def test_flow_backfill_mismatched_history_keeps_finances_but_flags_split(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    profile = {"id":"p1","start_ts":1796338800}
+    start = profile["start_ts"]
+    ledger._activate_cashflow_profile(profile)
+    ledger._append_cashflow(profile, [_cashflow_test_row(start)])
+    row = _cashflow_test_row(start,charge_kwh=0.0,missing_charge_kwh=15,**_flow_fields())
+    ledger._backfill_cashflow_flows(profile,[row])
+    total = ledger._cashflow_summary(profile,"2026-12-04","2026-12-01")["total"]
+    assert total["complete"]
+    assert not total["flows_complete"]
+    assert total["charge_from_solar_kwh"] is None
+    assert total["discharge_to_home_kwh"] == pytest.approx(.2)
+    assert total["net_return"] == pytest.approx(.1)
+
+
+@pytest.mark.parametrize("granularity",["quarter","hour","day","month"])
+def test_ac_chart_uses_only_profile_rows_and_aggregates_correctly(tmp_path,granularity):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    start = 1796338800
+    profile = {"id":"p1","start_ts":start}
+    ledger._activate_cashflow_profile(profile)
+    ledger._append_cashflow(profile,[
+        _cashflow_test_row(start,**_flow_fields()),
+        _cashflow_test_row(start+900,**_flow_fields()),
+    ])
+    begin = datetime.fromtimestamp(start-900,timezone.utc).isoformat()
+    end = datetime.fromtimestamp(start+3600,timezone.utc).isoformat()
+    result = ledger._cashflow_chart(profile,begin,end,granularity,"Europe/Amsterdam")
+    assert len(result["rows"]) == (2 if granularity == "quarter" else 1)
+    assert sum(r["net_return"] for r in result["rows"]) == pytest.approx(.2)
+    assert result["total"]["charge_kwh"] == pytest.approx(2)
+    assert result["total"]["charge_from_grid_kwh"] == pytest.approx(1.2)
+    assert result["total"]["complete"]
+    assert result["total"]["flows_complete"]
+    assert result["total"]["intervals"] == 2
+
+
+def test_ac_chart_does_not_invent_zero_before_start(tmp_path):
+    ledger = mod.Ledger(None,tmp_path/"ledger.db")
+    ledger._initialize()
+    start = 1796338800
+    profile = {"id":"p1","start_ts":start}
+    ledger._activate_cashflow_profile(profile)
+    result = ledger._cashflow_chart(profile,datetime.fromtimestamp(start-900,timezone.utc).isoformat(),
+                                   datetime.fromtimestamp(start,timezone.utc).isoformat(),"quarter","Europe/Amsterdam")
+    assert result["rows"] == []
+    assert result["total"]["net_return"] is None

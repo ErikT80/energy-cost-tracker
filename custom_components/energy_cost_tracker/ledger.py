@@ -17,7 +17,10 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+AC_FIELDS = ("charge_kwh", "discharge_kwh", "charge_cost", "discharge_value")
+AC_FLOW_FIELDS = ("charge_from_solar_kwh", "charge_from_grid_kwh",
+                  "discharge_to_home_kwh", "discharge_to_grid_kwh")
 
 
 class Ledger:
@@ -127,6 +130,7 @@ class Ledger:
                         "refusing to guess its format"
                     )
                 self._create_cashflow_table(conn)
+                self._add_cashflow_flows(conn)
                 # A genuinely fresh database already has the current table shape.
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
@@ -164,6 +168,11 @@ class Ledger:
                 version = 3
                 self._set_schema_version(conn, version)
                 continue
+            if version == 3:
+                self._add_cashflow_flows(conn)
+                version = 4
+                self._set_schema_version(conn, version)
+                continue
             raise RuntimeError(
                 f"No ledger migration path from schema {version} to {SCHEMA_VERSION}"
             )
@@ -191,6 +200,14 @@ class Ledger:
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_cashflow_day ON battery_cashflow(profile_id, local_day)
         """)
+
+    @staticmethod
+    def _add_cashflow_flows(conn: sqlite3.Connection) -> None:
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(battery_cashflow)")}
+        for field in AC_FLOW_FIELDS:
+            for column, kind in ((field, "REAL"), ("missing_" + field, "INTEGER")):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE battery_cashflow ADD COLUMN {column} {kind}")
 
     def _cashflow_profile(self) -> dict[str, Any] | None:
         raw = self._get_meta("battery_cashflow_profile")
@@ -248,7 +265,7 @@ class Ledger:
             "discharge_kwh", "charge_cost", "discharge_value",
             "missing_charge_kwh", "missing_discharge_kwh", "missing_charge_cost",
             "missing_discharge_value",
-        )
+        ) + AC_FLOW_FIELDS + tuple("missing_" + f for f in AC_FLOW_FIELDS)
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             active = conn.execute(
@@ -270,11 +287,108 @@ class Ledger:
                 + ",".join("?" for _ in range(len(columns) + 1)) + ")"
             )
             conn.executemany(
-                sql, [(profile["id"], *(row[key] for key in columns)) for row in rows]
+                sql, [(profile["id"], *(row.get(key) if key in AC_FLOW_FIELDS or key in
+                    tuple("missing_" + f for f in AC_FLOW_FIELDS) else row[key]
+                    for key in columns)) for row in rows]
             )
 
     async def async_append_cashflow(self, profile: dict[str, Any], rows: list[dict[str, Any]]) -> None:
         await self._async_run(self._append_cashflow, profile, rows)
+
+    def _cashflow_flow_cursor(self, profile):
+        with self._connection() as conn:
+            return conn.execute(
+                "SELECT MIN(start_ts) FROM battery_cashflow WHERE profile_id=? "
+                "AND missing_charge_from_solar_kwh IS NULL", (profile["id"],)
+            ).fetchone()[0]
+
+    async def async_cashflow_flow_cursor(self, profile):
+        return await self._async_run(self._cashflow_flow_cursor, profile)
+
+    def _backfill_cashflow_flows(self, profile, rows):
+        """Enrich existing RC7 rows only; never revise historical financial values."""
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute("SELECT value FROM meta WHERE key='battery_cashflow_profile'").fetchone()
+            if not active or json.loads(active[0])["id"] != profile["id"]:
+                raise ValueError("cashflow_profile_changed")
+            for row in rows:
+                old = conn.execute(
+                    "SELECT * FROM battery_cashflow WHERE profile_id=? AND start_ts=?",
+                    (profile["id"], row["start_ts"])
+                ).fetchone()
+                if not old or old["missing_charge_from_solar_kwh"] is not None:
+                    continue
+                values = {}
+                for total, pair in (
+                    ("charge_kwh", AC_FLOW_FIELDS[:2]),
+                    ("discharge_kwh", AC_FLOW_FIELDS[2:]),
+                ):
+                    # A different sample count, incomplete old/new total or changed
+                    # energy prevents claiming an exact match to the original row.
+                    compatible = (
+                        old["samples"] == row["samples"]
+                        and old["missing_" + total] == row["missing_" + total] == 0
+                        and math.isclose(old[total], row[total], abs_tol=1e-7, rel_tol=0)
+                    )
+                    for field in pair:
+                        values[field] = row[field] if compatible else 0.0
+                        values["missing_" + field] = row["missing_" + field] if compatible else old["samples"]
+                conn.execute(
+                    "UPDATE battery_cashflow SET " + ",".join(f"{key}=?" for key in values)
+                    + " WHERE profile_id=? AND start_ts=?",
+                    (*values.values(), profile["id"], row["start_ts"]),
+                )
+
+    async def async_backfill_cashflow_flows(self, profile, rows):
+        await self._async_run(self._backfill_cashflow_flows, profile, rows)
+
+    @staticmethod
+    def _ac_aggregate_sql():
+        return "COUNT(*) AS intervals, COALESCE(SUM(samples),0) AS samples," + ",".join(
+            f"COALESCE(SUM({key}),0) AS {key},"
+            f"COALESCE(SUM(COALESCE(missing_{key},samples)),0) AS missing_{key}"
+            for key in AC_FIELDS + AC_FLOW_FIELDS
+        )
+
+    @staticmethod
+    def _format_ac_row(row):
+        data = dict(row)
+        samples = int(data["samples"])
+        for field in AC_FIELDS + AC_FLOW_FIELDS:
+            if not samples or data["missing_" + field] >= samples:
+                data[field] = None
+        data["complete"] = bool(samples) and not any(data["missing_" + f] for f in AC_FIELDS)
+        data["flows_complete"] = bool(samples) and not any(data["missing_" + f] for f in AC_FLOW_FIELDS)
+        data["net_return"] = (
+            data["discharge_value"] - data["charge_cost"]
+            if data["discharge_value"] is not None and data["charge_cost"] is not None else None
+        )
+        return data
+
+    def _cashflow_chart(self, profile, start, end, granularity, tz_name):
+        """Use the same DST-aware buckets as the legacy chart, without mixing bases."""
+        begin, finish = self._parse_chart_dt(start), self._parse_chart_dt(end)
+        bounds = self._chart_bucket_bounds(begin, finish, granularity, tz_name)
+        if len(bounds) > 500:
+            raise ValueError("chart range produces too many buckets")
+        aggregate = self._ac_aggregate_sql()
+        base = " FROM battery_cashflow WHERE profile_id=? AND start_ts>=? AND end_ts<=?"
+        rows = []
+        with self._connection() as conn:
+            for a, b in bounds:
+                data = self._format_ac_row(conn.execute(
+                    "SELECT " + aggregate + base, (profile["id"], a.timestamp(), b.timestamp())
+                ).fetchone())
+                if data["intervals"]:
+                    rows.append({"start": a.isoformat(), "end": b.isoformat(), **data})
+            total = self._format_ac_row(conn.execute(
+                "SELECT " + aggregate + base, (profile["id"], begin.timestamp(), finish.timestamp())
+            ).fetchone())
+        return {"rows": rows, "total": total}
+
+    async def async_cashflow_chart(self, profile, start, end, granularity, tz_name):
+        return await self._async_run(self._cashflow_chart, profile, start, end, granularity, tz_name)
 
     def _cashflow_source_profiles(self, start: str, end: str) -> list[dict[str, Any]]:
         """Return the configuration at start plus subsequent recorded changes."""
@@ -293,26 +407,8 @@ class Ledger:
         return await self._async_run(self._cashflow_source_profiles, start, end)
 
     def _cashflow_summary(self, profile: dict[str, Any], today: str, month: str) -> dict[str, Any]:
-        fields = ("charge_kwh", "discharge_kwh", "charge_cost", "discharge_value")
-        aggregate = "COUNT(*) AS intervals, COALESCE(SUM(samples),0) AS samples," + ",".join(
-            f"COALESCE(SUM({key}),0) AS {key},COALESCE(SUM(missing_{key}),0) AS missing_{key}"
-            for key in fields
-        )
-
-        def format_row(row: sqlite3.Row) -> dict[str, Any]:
-            data = dict(row)
-            samples = int(data["samples"])
-            for field in fields:
-                if not samples or data["missing_" + field] >= samples:
-                    data[field] = None
-            data["complete"] = bool(samples) and not any(data["missing_" + f] for f in fields)
-            # Known subtotals are displayed with explicit incompleteness flags.
-            data["net_return"] = (
-                data["discharge_value"] - data["charge_cost"]
-                if data["discharge_value"] is not None and data["charge_cost"] is not None
-                else None
-            )
-            return data
+        aggregate = self._ac_aggregate_sql()
+        format_row = self._format_ac_row
 
         with self._connection() as conn:
             base = " FROM battery_cashflow WHERE profile_id=?"
@@ -334,6 +430,10 @@ class Ledger:
             result["days"] = [format_row(row) for row in reversed(daily)]
             cursor = conn.execute("SELECT MAX(end_ts)" + base, (profile["id"],)).fetchone()[0]
             result["covered_until"] = int(cursor) if cursor is not None else int(profile["start_ts"])
+            result["flow_backfill_pending"] = conn.execute(
+                "SELECT COUNT(*) FROM battery_cashflow WHERE profile_id=? AND missing_charge_from_solar_kwh IS NULL",
+                (profile["id"],)
+            ).fetchone()[0]
         return result
 
     async def async_cashflow_summary(self, profile: dict[str, Any], today: str, month: str) -> dict[str, Any]:
