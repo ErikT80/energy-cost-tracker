@@ -38,7 +38,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       battery_profit_series: true
     };
     this._chartTheme = "home_assistant";
-    this._investmentDraft = { pv: null, battery: null };
+    this._investmentDraft = { pv: null, battery: null, batteryStart: null };
     this._investmentSaving = false;
     this._investmentStatus = "";
     this._batteryEmptySaving = false;
@@ -161,6 +161,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
   }
 
   investmentPercent(value, investment) {
+    if (value === null || value === undefined) return null;
     const earned = Number(value);
     const cost = Number(investment);
     if (!Number.isFinite(earned) || !Number.isFinite(cost) || cost <= 0) return null;
@@ -853,6 +854,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const cfg = this._summary?.config || {};
     if (this._investmentDraft.pv === null) this._investmentDraft.pv = Number(cfg.pv_investment || 0);
     if (this._investmentDraft.battery === null) this._investmentDraft.battery = Number(cfg.battery_investment || 0);
+    if (this._investmentDraft.batteryStart === null) this._investmentDraft.batteryStart = cfg.battery_investment_start || "";
     const currency = this._summary?.currency || "EUR";
     const investmentFields = [
       ...(this.showPv() ? [{ key: "pv", label: this.tr("Investering zonnepanelen", "Solar investment"), value: this._investmentDraft.pv }] : []),
@@ -870,6 +872,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       ${this.renderFixedCostSettings()}
       ${investmentFields.length ? `<div class="settingsGroup investmentSettings"><div class="settingsTitle">${this.tr("Investeringen", "Investments")}</div>
         <div class="investmentFields">${investmentFields.map(item => `<label><span>${item.label} (${currency})</span><input type="number" min="0" step="0.01" inputmode="decimal" data-investment="${item.key}" value="${Number.isFinite(Number(item.value)) && Number(item.value) > 0 ? Number(item.value) : ""}" placeholder="0.00"></label>`).join("")}</div>
+        ${this.showBattery() ? `<div class="investmentFields"><label><span>${this.tr("Startdatum batterij-terugverdienberekening", "Battery investment start date")}</span><input id="batteryInvestmentStart" type="date" value="${/^\d{4}-\d{2}-\d{2}$/.test(this._investmentDraft.batteryStart || "") ? this._investmentDraft.batteryStart : ""}"><span class="hint">${this.tr("Leeg = volledige historie. Wijzigt alleen de terugverdienberekening.", "Empty = full history. Only affects investment progress.")}</span></label></div>` : ""}
         <div class="settingsActions"><button id="saveInvestments" class="primaryAction" ${this._investmentSaving ? "disabled" : ""}>${this._investmentSaving ? this.tr("Opslaan…", "Saving…") : this.tr("Opslaan", "Save")}</button>${this._investmentStatus ? `<span class="settingsStatus">${this._investmentStatus}</span>` : ""}</div>
       </div>` : ""}
       ${this.renderBatteryBasisSettings()}
@@ -917,7 +920,10 @@ class EnergyCostTrackerPanel extends HTMLElement {
     if (!this._hass || this._investmentSaving) return;
     const payload = { type: "energy_cost_tracker/settings/update" };
     if (this.showPv()) payload.pv_investment = Math.max(0, Number(this._investmentDraft.pv || 0));
-    if (this.showBattery()) payload.battery_investment = Math.max(0, Number(this._investmentDraft.battery || 0));
+    if (this.showBattery()) {
+      payload.battery_investment = Math.max(0, Number(this._investmentDraft.battery || 0));
+      payload.battery_investment_start = this._investmentDraft.batteryStart || "";
+    }
     this._investmentSaving = true;
     this._investmentStatus = "";
     this.render();
@@ -927,6 +933,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       this.updateLivePricesFromHass();
       this._investmentDraft.pv = Number(this._summary?.config?.pv_investment || 0);
       this._investmentDraft.battery = Number(this._summary?.config?.battery_investment || 0);
+      this._investmentDraft.batteryStart = this._summary?.config?.battery_investment_start || "";
       this._investmentStatus = this.tr("Opgeslagen", "Saved");
     } catch (err) {
       this._investmentStatus = `${this.tr("Opslaan mislukt", "Save failed")}: ${String(err)}`;
@@ -937,8 +944,8 @@ class EnergyCostTrackerPanel extends HTMLElement {
 
   renderInvestmentProgress(kind) {
     const cfg = this._summary?.config || {};
-    const total = this.period("total");
     const isSolar = kind === "solar";
+    const total = !isSolar && cfg.battery_investment_start ? this.period("battery_investment") : this.period("total");
     const investment = Number(isSolar ? cfg.pv_investment : cfg.battery_investment);
     if (!Number.isFinite(investment) || investment <= 0) return "";
     const exactKey = isSolar ? "pv_value" : "battery_profit";
@@ -950,6 +957,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const barWidth = ratio === null ? 0 : Math.max(0, Math.min(100, ratio));
     return `<div class="section investmentProgress">
       <div class="investmentCompact"><div><span>${isSolar ? this.tr("Investering zonnepanelen", "Solar investment") : this.tr("Investering batterij", "Battery investment")}</span><b>${earned === null ? "—" : `${this.money(earned)}${incomplete ? " *" : ""}`} / ${this.money(investment)}</b></div><strong>${ratio === null ? "—" : `${this.percent(ratio)}${incomplete ? " *" : ""}`}</strong></div>
+      ${!isSolar && cfg.battery_investment_start ? `<div class="hint">${this.tr("Vanaf", "From")} ${cfg.battery_investment_start}</div>` : ""}
       <div class="investmentBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio === null ? 0 : Math.round(barWidth)}"><i style="width:${barWidth.toFixed(2)}%"></i></div>
     </div>`;
   }
@@ -1790,6 +1798,10 @@ class EnergyCostTrackerPanel extends HTMLElement {
       this._investmentDraft[key] = el.value === "" ? 0 : Number(el.value);
       this._investmentStatus = "";
     }));
+    this.shadowRoot.querySelector("#batteryInvestmentStart")?.addEventListener("input", ev => {
+      this._investmentDraft.batteryStart = ev.target.value;
+      this._investmentStatus = "";
+    });
     this.shadowRoot.querySelector("#saveInvestments")?.addEventListener("click", () => this.saveInvestmentSettings());
     this.shadowRoot.querySelector("#savePanelAccess")?.addEventListener("click", () => this.savePanelAccess());
     this.shadowRoot.querySelector("#fixedEffectiveFrom")?.addEventListener("input", ev => { this._fixedCostDraft.effective_from = ev.target.value; this._fixedCostStatus = ""; });

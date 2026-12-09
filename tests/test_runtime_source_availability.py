@@ -1,7 +1,11 @@
 """Regression tests for source-availability classification."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
 import importlib.util
 from pathlib import Path
 import sys
@@ -107,3 +111,154 @@ def test_battery_power_sensors_are_not_cumulative_accounting_sources():
     assert "sensor.bat2_power" not in configured
     assert "sensor.bat1_charge" in configured
     assert "sensor.bat1_discharge" in configured
+
+
+def _live_runtime(tmp_path):
+    runtime = _runtime()
+    start = datetime(2026, 12, 4, 23, 12, tzinfo=timezone.utc)
+    states = {
+        entity: SimpleNamespace(state="10", attributes={"unit_of_measurement": "kWh"})
+        for entity in runtime._configured_energy_entities()
+    }
+    runtime.hass.states = states
+    async def executor(func, *args):
+        return func(*args)
+    runtime.hass.async_add_executor_job = executor
+    runtime.ledger = RUNTIME.Ledger(runtime.hass, tmp_path / "ledger.db")
+    runtime.ledger._initialize()
+    runtime.inventory = RUNTIME.BatteryInventory(energy_kwh=4.0, cost_basis=1.0, basis_known=True)
+    for key, entity in runtime._battery_counter_map().items():
+        runtime.ledger._observe_source(key, entity, 10.0, start.isoformat())
+    runtime.ledger._set_meta("last_tick", start.isoformat())
+    return runtime, states, start
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_short_unchanged_fleet_outage_preserves_basis(tmp_path, restart):
+    runtime, states, start = _live_runtime(tmp_path)
+    async def scenario():
+        entity = "sensor.bat1_charge"
+        states[entity].state = "unavailable"
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=1), {entity}, False)
+        assert runtime.inventory.basis_known
+        await runtime._async_save_inventory()
+        if restart:
+            runtime._battery_outage = None
+            runtime._degraded_battery_sources.clear()
+            await runtime._async_load_inventory()
+            await runtime._async_load_degraded_battery_sources()
+        states[entity].state = "10"
+        assert not await runtime._async_update_battery_outage(start + timedelta(minutes=3), set(), False)
+        assert runtime.inventory.basis_known
+        assert runtime.inventory.energy_kwh == 4.0
+        assert runtime.inventory.cost_basis == 1.0
+        assert all(row["segment"] == 1 for row in runtime.ledger._source_states())
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("entity,value,minutes", [
+    ("sensor.bat1_charge", "10.1", 2),
+    ("sensor.bat2_discharge", "10.1", 2),
+    ("sensor.bat1_charge", "0", 2),
+    ("sensor.bat1_charge", "10", 6),
+])
+def test_unsafe_recovery_rebaselines_fleet(tmp_path, entity, value, minutes):
+    runtime, states, start = _live_runtime(tmp_path)
+    async def scenario():
+        missing = "sensor.bat1_charge"
+        states[missing].state = "unavailable"
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=1), {missing}, False)
+        states[missing].state = "10"
+        states[entity].state = value
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=minutes), set(), False)
+        assert not runtime.inventory.basis_known
+        assert all(row["segment"] == 2 for row in runtime.ledger._source_states())
+        assert runtime._battery_outage is None
+        for key, source in runtime._battery_counter_map().items():
+            delta, _quality = await runtime._source_delta(key, source, start + timedelta(minutes=minutes+1))
+            assert delta == 0
+    asyncio.run(scenario())
+
+
+def test_observed_fleet_movement_latches_even_if_reading_returns(tmp_path):
+    runtime, states, start = _live_runtime(tmp_path)
+    async def scenario():
+        missing = "sensor.bat1_charge"
+        states[missing].state = "unavailable"
+        states["sensor.bat2_discharge"].state = "10.1"
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=1), {missing}, False)
+        assert not runtime.inventory.basis_known
+        states[missing].state = "10"
+        states["sensor.bat2_discharge"].state = "10"
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=2), set(), False)
+        assert not runtime.inventory.basis_known
+    asyncio.run(scenario())
+
+
+def test_legacy_rc4_checkpoint_recovery_is_conservative(tmp_path):
+    runtime, states, start = _live_runtime(tmp_path)
+    async def scenario():
+        await runtime.ledger.async_set_meta("degraded_battery_sources", '["sensor.bat1_charge"]')
+        await runtime._async_load_degraded_battery_sources()
+        assert await runtime._async_update_battery_outage(start + timedelta(minutes=1), set(), False)
+        assert not runtime.inventory.basis_known
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1"])
+def test_invalid_cumulative_energy_rejected(value):
+    assert RUNTIME._energy_kwh(SimpleNamespace(state=value, attributes={"unit_of_measurement": "kWh"})) is None
+
+
+def test_investment_start_uses_local_midnight_and_preserves_total(tmp_path, monkeypatch):
+    runtime, states, start = _live_runtime(tmp_path)
+    runtime.hass.config.time_zone = "Europe/Amsterdam"
+    tz = ZoneInfo("Europe/Amsterdam")
+    monkeypatch.setattr(RUNTIME.dt_util, "get_time_zone", lambda _name: tz)
+    monkeypatch.setattr(RUNTIME.dt_util, "now", lambda: datetime(2026, 12, 5, 12, tzinfo=tz))
+    runtime.entry.options[RUNTIME.CONF_BATTERY_INVESTMENT_START] = "2026-12-05"
+    for a, b, profit in [
+        ("2026-12-04T22:45:00+00:00", "2026-12-04T23:00:00+00:00", 3.0),
+        ("2026-12-04T23:00:00+00:00", "2026-12-04T23:15:00+00:00", 2.0),
+    ]:
+        runtime.ledger._insert_interval({"start_ts": a, "end_ts": b, "seconds": 900.0,
+            "battery_profit": profit, "net_cost": 0.0, "quality": "exact"})
+    asyncio.run(runtime.async_refresh_summary())
+    assert runtime.summary["periods"]["total"]["battery_profit"] == pytest.approx(5.0)
+    assert runtime.summary["periods"]["battery_investment"]["battery_profit"] == pytest.approx(2.0)
+    assert runtime.summary["periods"]["battery_investment"]["period_start"] == "2026-12-05T00:00:00+01:00"
+
+
+def test_outage_grid_accounting_continues_and_soc_cannot_clear_basis(tmp_path, monkeypatch):
+    runtime, states, start = _live_runtime(tmp_path)
+    runtime.config[RUNTIME.CONF_BATTERY_SOC] = ["sensor.soc1", "sensor.soc2"]
+    for entity in runtime.config[RUNTIME.CONF_BATTERY_SOC]:
+        states[entity] = SimpleNamespace(state="5", attributes={})
+    runtime.config[RUNTIME.CONF_IMPORT_PRICE] = "sensor.price"
+    states["sensor.price"] = SimpleNamespace(state="0.25", attributes={"unit_of_measurement": "EUR/kWh"})
+    runtime.ledger._observe_source("grid_import", "sensor.grid_import", 10.0, start.isoformat())
+    runtime.ledger._observe_source("grid_export", "sensor.grid_export", 10.0, start.isoformat())
+    now = [start + timedelta(minutes=1)]
+    monkeypatch.setattr(RUNTIME.dt_util, "utcnow", lambda: now[0])
+    monkeypatch.setattr(RUNTIME.dt_util, "now", lambda: now[0])
+    states["sensor.bat1_charge"].state = "unavailable"
+    states["sensor.bat2_discharge"].state = "10.1"
+    states["sensor.grid_import"].state = "10.1"
+    async def scenario():
+        await runtime.async_process_tick(force_flush=True)
+        assert runtime.summary["live"]["accounting_degraded"]
+        assert not runtime.inventory.basis_known
+        assert runtime.inventory.energy_kwh == 4.0
+        total = runtime.summary["periods"]["total"]
+        assert total["grid_import_kwh"] == pytest.approx(0.1)
+        assert total["import_cost"] == pytest.approx(0.025)
+        assert total["incomplete_battery_intervals"] == 1
+        states["sensor.bat1_charge"].state = "10"
+        now[0] += timedelta(minutes=1)
+        await runtime.async_process_tick(force_flush=True)
+        assert not runtime.inventory.basis_known
+        now[0] += timedelta(minutes=1)
+        await runtime.async_process_tick(force_flush=True)
+        assert runtime.inventory.basis_known
+        assert runtime.inventory.energy_kwh == 0.0
+    asyncio.run(scenario())
