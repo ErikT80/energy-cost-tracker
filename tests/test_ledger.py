@@ -1167,3 +1167,78 @@ def test_replay_honors_historical_counter_reset_events(tmp_path):
     assert result["first_blocker"]["reason"] == "battery_counter_discontinuity"
     assert result["repaired_intervals"] == 0
     assert not result["live_inventory_initialized"]
+
+
+def _cashflow_test_row(start, **fields):
+    return {
+        "start_ts": start, "end_ts": start + 900, "local_day": "2026-12-04",
+        "samples": 15, "charge_kwh": 1.0, "discharge_kwh": 0.5,
+        "charge_cost": 0.2, "discharge_value": 0.3,
+        "missing_charge_kwh": 0, "missing_discharge_kwh": 0,
+        "missing_charge_cost": 0, "missing_discharge_value": 0,
+        **fields,
+    }
+
+
+def test_ac_cashflow_schema_migration_preserves_existing_ledger(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    _basis_row(ledger, 0, 15, battery_profit=0.25)
+    original = _basis_rows(ledger)
+    with ledger._connection() as conn:
+        conn.execute("DROP TABLE battery_cashflow")
+        conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+    ledger._initialize()
+    assert _basis_rows(ledger) == original
+    assert ledger._get_meta("schema_version") == "3"
+    assert ledger._cashflow_profile() is None
+
+
+def test_ac_cashflow_cursor_summary_and_profile_isolation(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    first = {"id":"p1", "start_ts":1796338800}
+    second = {"id":"p2", "start_ts":1796338800}
+    ledger._activate_cashflow_profile(first)
+    assert ledger._cashflow_cursor(first) == first["start_ts"]
+    row = _cashflow_test_row(first["start_ts"])
+    ledger._append_cashflow(first, [row])
+    # Retry or accidental discontinuity cannot double-count or advance cursor.
+    with pytest.raises(ValueError, match="noncontiguous"):
+        ledger._append_cashflow(first, [row])
+    with pytest.raises(ValueError, match="noncontiguous"):
+        ledger._append_cashflow(first, [_cashflow_test_row(first["start_ts"]+1800)])
+    ledger._append_cashflow(first, [_cashflow_test_row(first["start_ts"]+900,
+        missing_charge_cost=2, charge_cost=0.1)])
+    restored = mod.Ledger(None, tmp_path / "ledger.db")
+    restored._initialize()
+    assert restored._cashflow_profile() == first
+    summary = restored._cashflow_summary(first, "2026-12-04", "2026-12-01")
+    assert summary["covered_until"] == first["start_ts"] + 1800
+    assert summary["total"]["net_return"] == pytest.approx(0.3)
+    assert not summary["total"]["complete"]
+    assert summary["total"]["missing_charge_cost"] == 2
+    assert len(summary["days"]) == 1
+    restored._activate_cashflow_profile(second)
+    assert restored._cashflow_cursor(second) == second["start_ts"]
+    assert restored._cashflow_summary(second,"2026-12-04","2026-12-01")["total"]["net_return"] is None
+    with pytest.raises(ValueError, match="profile_changed"):
+        restored._append_cashflow(first, [_cashflow_test_row(first["start_ts"]+1800)])
+    restored._deactivate_cashflow_profile()
+    assert restored._cashflow_profile() is None
+    assert restored._cashflow_cursor(first) == first["start_ts"] + 1800
+
+
+def test_ac_summary_unrecorded_does_not_appear_as_zero(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "ledger.db")
+    ledger._initialize()
+    profile = {"id":"p1","start_ts":1796338800}
+    ledger._activate_cashflow_profile(profile)
+    row = _cashflow_test_row(profile["start_ts"], charge_kwh=0, discharge_kwh=0,
+        charge_cost=0, discharge_value=0, missing_charge_kwh=15,
+        missing_discharge_kwh=15, missing_charge_cost=15, missing_discharge_value=15)
+    ledger._append_cashflow(profile,[row])
+    summary = ledger._cashflow_summary(profile,"2026-12-04","2026-12-01")["total"]
+    assert summary["charge_cost"] is None
+    assert summary["net_return"] is None
+    assert not summary["complete"]

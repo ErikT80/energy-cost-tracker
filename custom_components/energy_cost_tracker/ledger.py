@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Ledger:
@@ -126,6 +126,7 @@ class Ledger:
                         "Existing Energy Cost Tracker ledger has no schema version; "
                         "refusing to guess its format"
                     )
+                self._create_cashflow_table(conn)
                 # A genuinely fresh database already has the current table shape.
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
@@ -158,9 +159,185 @@ class Ledger:
                 version = 2
                 self._set_schema_version(conn, version)
                 continue
+            if version == 2:
+                self._create_cashflow_table(conn)
+                version = 3
+                self._set_schema_version(conn, version)
+                continue
             raise RuntimeError(
                 f"No ledger migration path from schema {version} to {SCHEMA_VERSION}"
             )
+
+    @staticmethod
+    def _create_cashflow_table(conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS battery_cashflow (
+                profile_id TEXT NOT NULL,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL,
+                local_day TEXT NOT NULL,
+                samples INTEGER NOT NULL,
+                charge_kwh REAL NOT NULL,
+                discharge_kwh REAL NOT NULL,
+                charge_cost REAL NOT NULL,
+                discharge_value REAL NOT NULL,
+                missing_charge_kwh INTEGER NOT NULL,
+                missing_discharge_kwh INTEGER NOT NULL,
+                missing_charge_cost INTEGER NOT NULL,
+                missing_discharge_value INTEGER NOT NULL,
+                PRIMARY KEY(profile_id, start_ts)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cashflow_day ON battery_cashflow(profile_id, local_day)
+        """)
+
+    def _cashflow_profile(self) -> dict[str, Any] | None:
+        raw = self._get_meta("battery_cashflow_profile")
+        return json.loads(raw) if raw else None
+
+    async def async_cashflow_profile(self) -> dict[str, Any] | None:
+        return await self._async_run(self._cashflow_profile)
+
+    def _activate_cashflow_profile(self, profile: dict[str, Any]) -> None:
+        """Switch active profile without deleting any previous calculated rows."""
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('battery_cashflow_profile',?)",
+                (json.dumps(profile, sort_keys=True),),
+            )
+            conn.execute(
+                "INSERT INTO events(ts,event_type,source_key,details) VALUES(?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(), "battery_cashflow_configured",
+                 "battery_cashflow", json.dumps(profile, sort_keys=True)),
+            )
+
+    async def async_activate_cashflow_profile(self, profile: dict[str, Any]) -> None:
+        await self._async_run(self._activate_cashflow_profile, profile)
+
+    def _deactivate_cashflow_profile(self) -> None:
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM meta WHERE key='battery_cashflow_profile'")
+            conn.execute(
+                "INSERT INTO events(ts,event_type,source_key,details) VALUES(?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(), "battery_cashflow_disabled", "battery_cashflow", None),
+            )
+
+    async def async_deactivate_cashflow_profile(self) -> None:
+        await self._async_run(self._deactivate_cashflow_profile)
+
+    def _cashflow_cursor(self, profile: dict[str, Any]) -> int:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT MAX(end_ts) FROM battery_cashflow WHERE profile_id=?",
+                (profile["id"],),
+            ).fetchone()
+        return int(row[0]) if row[0] is not None else int(profile["start_ts"])
+
+    async def async_cashflow_cursor(self, profile: dict[str, Any]) -> int:
+        return await self._async_run(self._cashflow_cursor, profile)
+
+    def _append_cashflow(self, profile: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+        """Commit contiguous quarter rows atomically; refuse gaps or duplicates."""
+        if not rows:
+            return
+        columns = (
+            "start_ts", "end_ts", "local_day", "samples", "charge_kwh",
+            "discharge_kwh", "charge_cost", "discharge_value",
+            "missing_charge_kwh", "missing_discharge_kwh", "missing_charge_cost",
+            "missing_discharge_value",
+        )
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                "SELECT value FROM meta WHERE key='battery_cashflow_profile'"
+            ).fetchone()
+            if not active or json.loads(active[0])["id"] != profile["id"]:
+                raise ValueError("cashflow_profile_changed")
+            cursor = conn.execute(
+                "SELECT MAX(end_ts) FROM battery_cashflow WHERE profile_id=?",
+                (profile["id"],),
+            ).fetchone()[0]
+            cursor = int(cursor) if cursor is not None else int(profile["start_ts"])
+            for row in rows:
+                if row["start_ts"] != cursor or row["end_ts"] != cursor + 900:
+                    raise ValueError("cashflow_noncontiguous_rows")
+                cursor = row["end_ts"]
+            sql = (
+                "INSERT INTO battery_cashflow(profile_id," + ",".join(columns) + ") VALUES("
+                + ",".join("?" for _ in range(len(columns) + 1)) + ")"
+            )
+            conn.executemany(
+                sql, [(profile["id"], *(row[key] for key in columns)) for row in rows]
+            )
+
+    async def async_append_cashflow(self, profile: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+        await self._async_run(self._append_cashflow, profile, rows)
+
+    def _cashflow_source_profiles(self, start: str, end: str) -> list[dict[str, Any]]:
+        """Return the configuration at start plus subsequent recorded changes."""
+        with self._connection() as conn:
+            first = conn.execute(
+                "SELECT config_json FROM profiles WHERE effective_from<=? ORDER BY effective_from DESC,id DESC LIMIT 1",
+                (start,),
+            ).fetchone()
+            rest = conn.execute(
+                "SELECT config_json FROM profiles WHERE effective_from>? AND effective_from<? ORDER BY effective_from,id",
+                (start, end),
+            ).fetchall()
+        return ([json.loads(first[0])] if first else []) + [json.loads(row[0]) for row in rest]
+
+    async def async_cashflow_source_profiles(self, start: str, end: str) -> list[dict[str, Any]]:
+        return await self._async_run(self._cashflow_source_profiles, start, end)
+
+    def _cashflow_summary(self, profile: dict[str, Any], today: str, month: str) -> dict[str, Any]:
+        fields = ("charge_kwh", "discharge_kwh", "charge_cost", "discharge_value")
+        aggregate = "COUNT(*) AS intervals, COALESCE(SUM(samples),0) AS samples," + ",".join(
+            f"COALESCE(SUM({key}),0) AS {key},COALESCE(SUM(missing_{key}),0) AS missing_{key}"
+            for key in fields
+        )
+
+        def format_row(row: sqlite3.Row) -> dict[str, Any]:
+            data = dict(row)
+            samples = int(data["samples"])
+            for field in fields:
+                if not samples or data["missing_" + field] >= samples:
+                    data[field] = None
+            data["complete"] = bool(samples) and not any(data["missing_" + f] for f in fields)
+            # Known subtotals are displayed with explicit incompleteness flags.
+            data["net_return"] = (
+                data["discharge_value"] - data["charge_cost"]
+                if data["discharge_value"] is not None and data["charge_cost"] is not None
+                else None
+            )
+            return data
+
+        with self._connection() as conn:
+            base = " FROM battery_cashflow WHERE profile_id=?"
+            result = {}
+            for name, extra, args in (
+                ("total", "", ()),
+                ("today", " AND local_day=?", (today,)),
+                ("month", " AND local_day>=? AND local_day<=?", (month, today)),
+            ):
+                row = conn.execute(
+                    "SELECT " + aggregate + base + extra, (profile["id"], *args)
+                ).fetchone()
+                result[name] = format_row(row)
+            daily = conn.execute(
+                "SELECT local_day," + aggregate + base
+                + " GROUP BY local_day ORDER BY local_day DESC LIMIT 31",
+                (profile["id"],),
+            ).fetchall()
+            result["days"] = [format_row(row) for row in reversed(daily)]
+            cursor = conn.execute("SELECT MAX(end_ts)" + base, (profile["id"],)).fetchone()[0]
+            result["covered_until"] = int(cursor) if cursor is not None else int(profile["start_ts"])
+        return result
+
+    async def async_cashflow_summary(self, profile: dict[str, Any], today: str, month: str) -> dict[str, Any]:
+        return await self._async_run(self._cashflow_summary, profile, today, month)
 
     async def _async_run(self, func, *args):
         """Run one database operation while respecting the backup barrier."""

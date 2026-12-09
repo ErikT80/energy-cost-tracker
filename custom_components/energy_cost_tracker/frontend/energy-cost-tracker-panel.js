@@ -44,6 +44,9 @@ class EnergyCostTrackerPanel extends HTMLElement {
     this._batteryEmptySaving = false;
     this._batteryEmptyStatus = "";
     this._basisDraft = { date: null, energy: "", price: "0" };
+    this._cashflowDraft = null;
+    this._cashflowSaving = false;
+    this._cashflowStatus = "";
     this._basisPreview = null;
     this._basisBusy = false;
     this._basisError = false;
@@ -881,6 +884,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       </div>` : ""}
       ${this.renderBatteryBasisSettings()}
       ${this.renderBatteryInitialization()}
+      ${this.renderCashflowSettings()}
     </div>`;
   }
 
@@ -896,6 +900,95 @@ class EnergyCostTrackerPanel extends HTMLElement {
     return `<div class="settingsGroup batteryBasisSettings"><div class="settingsTitle">${this.tr("Batterij cost basis", "Battery cost basis")}</div>
       <div class="settingsStatus">${this.tr("De beginvoorraad van de batterij is nog onbekend. Gebruik deze actie alleen wanneer alle gekoppelde batterijen daadwerkelijk leeg zijn.", "The battery's initial inventory is still unknown. Use this action only when all connected batteries are physically empty.")}</div>
       <div class="settingsActions"><button id="markBatteryEmpty" class="warningAction" ${this._batteryEmptySaving ? "disabled" : ""}>${this._batteryEmptySaving ? this.tr("Bezig…", "Working…") : this.tr("Batterij is nu leeg", "Battery is empty now")}</button>${this._batteryEmptyStatus ? `<span class="settingsStatus">${this._batteryEmptyStatus}</span>` : ""}</div>
+    </div>`;
+  }
+
+  renderCashflowSettings() {
+    if (!this.isAdmin() || (!this.hasBattery() && !this._summary?.battery_cashflow)) return "";
+    const p = this._summary?.battery_cashflow?.profile;
+    const cfg = this._summary?.config || {};
+    if (!this._cashflowDraft) this._cashflowDraft = {
+      date: p?.start_date || cfg.battery_investment_start || "",
+      charge: (p?.charge_entities || []).join(", "),
+      discharge: (p?.discharge_entities || []).join(", ")
+    };
+    const d = this._cashflowDraft;
+    const esc = value => String(value || "").replace(/[&<>"']/g, c => ({
+      "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+    })[c]);
+    return `<div class="settingsGroup batteryBasisSettings">
+      <div class="settingsTitle">${this.tr("Batterij AC-rendement", "Battery AC cashflow")}</div>
+      <div class="settingsStatus">${this.tr("Gebruik externe cumulatieve AC-energiemeters, niet de interne batterijtellers. Alle AC-laadenergie (ook standby) telt mee. De oorspronkelijke interne boekhouding blijft apart bestaan.", "Use external cumulative AC energy meters, not internal battery counters. All AC input (including standby) is counted. The original internal accounting remains separate.")}</div>
+      <div class="investmentFields">
+        <label><span>${this.tr("Startdatum (00:00)", "Start date (00:00)")}</span><input type="date" data-cashflow-field="date" value="${esc(d.date)}"></label>
+        <label><span>${this.tr("AC import / laden (kWh)", "AC import / charge (kWh)")}</span><input type="text" data-cashflow-field="charge" value="${esc(d.charge)}" placeholder="sensor.battery_1_energy_import, sensor.battery_2_energy_import"></label>
+        <label><span>${this.tr("AC export / ontladen (kWh)", "AC export / discharge (kWh)")}</span><input type="text" data-cashflow-field="discharge" value="${esc(d.discharge)}" placeholder="sensor.battery_1_energy_export, sensor.battery_2_energy_export"></label>
+      </div>
+      <div class="settingsStatus">${this.tr("Scheid meerdere entity-ID's met komma's. Recorder moet historische AC-, net-, PV- en tariefgegevens bevatten. De berekening wordt in begrensde delen opgebouwd; ontbrekende historie blijft gemarkeerd. De AC-startdatum wordt ook voor de AC-terugverdienteller gebruikt.", "Separate entity IDs with commas. Recorder must contain historical AC, grid, PV and tariff data. The calculation catches up in bounded chunks; missing history is flagged. The AC start date also controls AC investment progress.")}</div>
+      <div class="settingsActions"><button id="saveCashflow" class="primaryAction" ${this._cashflowSaving ? "disabled" : ""}>${this._cashflowSaving ? this.tr("Opslaan…", "Saving…") : this.tr("AC-rendement activeren", "Enable AC cashflow")}</button>
+      ${p ? `<button id="disableCashflow" class="warningAction" ${this._cashflowSaving ? "disabled" : ""}>${this.tr("Deactiveren", "Disable")}</button>` : ""}
+      ${this._cashflowStatus ? `<span class="settingsStatus">${esc(this._cashflowStatus)}</span>` : ""}</div>
+    </div>`;
+  }
+
+  async saveCashflow(disable = false) {
+    if (!this._hass || !this.isAdmin() || this._cashflowSaving) return;
+    const d = this._cashflowDraft || {};
+    const ids = value => String(value || "").split(/[,\s]+/).filter(Boolean);
+    const message = disable
+      ? this.tr("AC-rendement deactiveren? De berekende historie blijft bewaard.", "Disable AC cashflow? The calculated history is retained.")
+      : this.tr("Bevestig de AC-energiemeters en startdatum. De Recorder-historie wordt gereconstrueerd in een afzonderlijke tabel.", "Confirm the AC energy meters and start date. Recorder history is reconstructed in a separate table.");
+    if (!window.confirm(message)) return;
+    this._cashflowSaving = true;
+    this._cashflowStatus = "";
+    this.render();
+    try {
+      await this._hass.callWS({
+        type: "energy_cost_tracker/battery/cashflow/configure",
+        start_date: d.date || "", charge_entities: ids(d.charge),
+        discharge_entities: ids(d.discharge), enabled: !disable
+      });
+      this._summary = await this._hass.callWS({type:"energy_cost_tracker/summary"});
+      this._cashflowStatus = disable ? this.tr("Gedeactiveerd", "Disabled") : this.tr("Opgeslagen. Historie wordt opgebouwd.", "Saved. History will catch up.");
+    } catch (err) {
+      this._cashflowStatus = `${this.tr("Opslaan mislukt", "Save failed")}: ${String(err?.message || err?.code || err)}`;
+    }
+    this._cashflowSaving = false;
+    this.render();
+  }
+
+  cashflowMoney(data, field) {
+    const value = data?.[field];
+    if (value === null || value === undefined) return "—";
+    const missing = field === "net_return"
+      ? Number(data.missing_charge_cost || 0) + Number(data.missing_discharge_value || 0)
+      : Number(data["missing_" + field] || 0);
+    return this.money(value) + (missing ? " *" : "");
+  }
+
+  renderBatteryCashflow() {
+    const cf = this._summary?.battery_cashflow;
+    if (!cf) return "";
+    const t = cf.total || {};
+    const money = (row, field) => this.cashflowMoney(row, field);
+    const energy = (row, field) => row?.[field] == null ? "—" :
+      `${this.num(row[field], 3)} kWh${Number(row["missing_" + field] || 0) ? " *" : ""}`;
+    const status = cf.error
+      ? `${this.tr("AC-berekening gepauzeerd", "AC calculation paused")}: ${String(cf.error).replace(/[^a-zA-Z0-9_]/g, "")}`
+      : cf.caught_up ? this.tr("Bijgewerkt t/m", "Processed through") : this.tr("Historie wordt opgebouwd t/m", "Catching up through");
+    const rows = (cf.days || []).map(row => `<tr><td>${String(row.local_day).replace(/[^0-9-]/g,"")}</td><td>${energy(row,"charge_kwh")}</td><td>${energy(row,"discharge_kwh")}</td><td>${money(row,"charge_cost")}</td><td>${money(row,"discharge_value")}</td><td>${money(row,"net_return")}</td></tr>`).join("");
+    return `<div class="section"><h2>${this.tr("Batterij AC-rendement", "Battery AC cashflow")}</h2>
+      <div class="assetDetailLine"><span>${this.tr("Vanaf", "From")} ${String(cf.profile?.start_date || "").replace(/[^0-9-]/g,"")}</span><span>${status} ${this.dateTime(new Date(Number(cf.covered_until) * 1000).toISOString())}</span><button id="refreshCashflow">${this.tr("Vernieuwen", "Refresh")}</button></div>
+      ${this.kpiStrip([
+        {label:this.tr("AC inkoopkosten incl. standby", "AC input cost incl. standby"), value:money(t,"charge_cost"), sub:energy(t,"charge_kwh")},
+        {label:this.tr("AC ontlaadwaarde", "AC output value"), value:money(t,"discharge_value"), sub:energy(t,"discharge_kwh")},
+        {label:this.tr("Netto rendement", "Net cash return"), value:money(t,"net_return")},
+        {label:this.tr("Netto vandaag", "Net today"), value:money(cf.today,"net_return")}
+      ])}
+      <div class="hint">${this.tr("Netto = ontlaadwaarde minus AC-inputkosten. Dit omvat vermeden afname, terugleverwaarde en standby, zonder interne voorraadwaardering. * = onvolledig bekend subtotaal; de huidige dag loopt tot de laatst verwerkte kwartiergrens.", "Net = output value minus AC input cost. Includes avoided purchases, export value and standby, without internal inventory valuation. * = incomplete known subtotal; the current day runs through the last processed quarter.")}</div>
+      ${!cf.caught_up ? `<div class="settingsStatus">${this.tr("Terugverdienberekening is voorlopig totdat de historie is ingehaald.", "Investment progress is provisional until history catches up.")}</div>` : ""}
+      ${rows ? `<div style="overflow-x:auto"><table><thead><tr><th>${this.tr("Datum","Date")}</th><th>${this.tr("AC laden","AC in")}</th><th>${this.tr("AC ontladen","AC out")}</th><th>${this.tr("Kosten","Cost")}</th><th>${this.tr("Waarde","Value")}</th><th>${this.tr("Netto","Net")}</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+      <div class="hint">${this.tr("Dagoverzicht: meest recente 31 dagen; totaal omvat de volledige gekozen periode.", "Daily view: most recent 31 days; totals include the entire selected period.")}</div>
     </div>`;
   }
 
@@ -1012,13 +1105,15 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const exactKey = isSolar ? "pv_value" : "battery_profit";
     const knownKey = isSolar ? "known_pv_value" : "known_battery_profit";
     const incompleteKey = isSolar ? "incomplete_pv_intervals" : "incomplete_battery_intervals";
-    const earned = this.knownPeriodValue(total, exactKey, knownKey);
+    const cf = !isSolar ? this._summary?.battery_cashflow : null;
+    const earned = cf ? cf.total?.net_return : this.knownPeriodValue(total, exactKey, knownKey);
     const ratio = this.investmentPercent(earned, investment);
-    const incomplete = Number(total?.[incompleteKey] || 0) > 0;
+    const incomplete = cf ? (!cf.caught_up || !cf.total?.complete || Boolean(cf.error)) : Number(total?.[incompleteKey] || 0) > 0;
+    const investmentStart = cf?.profile?.start_date || cfg.battery_investment_start;
     const barWidth = ratio === null ? 0 : Math.max(0, Math.min(100, ratio));
     return `<div class="section investmentProgress">
       <div class="investmentCompact"><div><span>${isSolar ? this.tr("Investering zonnepanelen", "Solar investment") : this.tr("Investering batterij", "Battery investment")}</span><b>${earned === null ? "—" : `${this.money(earned)}${incomplete ? " *" : ""}`} / ${this.money(investment)}</b></div><strong>${ratio === null ? "—" : `${this.percent(ratio)}${incomplete ? " *" : ""}`}</strong></div>
-      ${!isSolar && cfg.battery_investment_start ? `<div class="hint">${this.tr("Vanaf", "From")} ${cfg.battery_investment_start}</div>` : ""}
+      ${!isSolar && investmentStart ? `<div class="hint">${this.tr("Vanaf", "From")} ${String(investmentStart).replace(/[^0-9-]/g,"")}${cf ? " · " + this.tr("AC-nettorendement", "AC net cash return") : ""}</div>` : ""}
       <div class="investmentBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio === null ? 0 : Math.round(barWidth)}"><i style="width:${barWidth.toFixed(2)}%"></i></div>
     </div>`;
   }
@@ -1811,7 +1906,8 @@ class EnergyCostTrackerPanel extends HTMLElement {
       { label:this.tr("Winst maand","Profit this month"), value:this.periodMoney(m,"battery_profit","known_battery_profit","incomplete_battery_intervals") }
     ];
     const inventory = this.hasBattery() ? `<div class="section assetDetailLine"><span>${this.tr("Batterijvoorraad", "Battery inventory")}</span><b>${this.num(inv.energy_kwh)} kWh</b><span>${this.tr("cost basis", "cost basis")} ${this.money(inv.cost_basis)}</span>${inv.average_price == null ? "" : `<span>${this.tr("gem. opgeslagen", "avg. stored")} ${this.price(inv.average_price)}</span>`}<span>${inv.basis_known ? this.tr("basis bekend", "basis known") : this.tr("basis onvolledig", "basis incomplete")}</span></div>` : "";
-    return `${historicalNotice}${this.renderAssetChart("battery")}${this.kpiStrip(kpis)}${inventory}${this.renderInvestmentProgress("battery")}`;
+    const cf = this._summary?.battery_cashflow;
+    return `${historicalNotice}${this.renderBatteryCashflow()}${cf ? this.renderInvestmentProgress("battery") : ""}${cf ? `<div class="section"><h2>${this.tr("Interne batterijboekhouding", "Internal battery accounting")}</h2><div class="hint">${this.tr("Onderstaande grafiek en winst gebruiken de oorspronkelijke interne energietellers en gewogen kostenbasis, niet de AC-rendementsberekening.", "The chart and profit below use the original internal energy counters and weighted cost basis, not AC cashflow.")}</div></div>` : ""}${this.renderAssetChart("battery")}${this.kpiStrip(kpis)}${inventory}${cf ? "" : this.renderInvestmentProgress("battery")}`;
   }
 
   renderHistory() {
@@ -1872,6 +1968,13 @@ class EnergyCostTrackerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-fixed-edit]").forEach(el => el.addEventListener("click", () => this.editFixedCost(el.dataset.fixedEdit)));
     this.shadowRoot.querySelectorAll("[data-fixed-delete]").forEach(el => el.addEventListener("click", () => this.deleteFixedCost(el.dataset.fixedDelete)));
     this.shadowRoot.querySelector("#markBatteryEmpty")?.addEventListener("click", () => this.markBatteryEmpty());
+    this.shadowRoot.querySelectorAll("[data-cashflow-field]").forEach(el => el.addEventListener("input", () => {
+      this._cashflowDraft[el.dataset.cashflowField] = el.value;
+      this._cashflowStatus = "";
+    }));
+    this.shadowRoot.querySelector("#saveCashflow")?.addEventListener("click", () => this.saveCashflow(false));
+    this.shadowRoot.querySelector("#disableCashflow")?.addEventListener("click", () => this.saveCashflow(true));
+    this.shadowRoot.querySelector("#refreshCashflow")?.addEventListener("click", () => this.loadSummary());
     this.shadowRoot.querySelectorAll("[data-basis-field]").forEach(el => el.addEventListener("input", () => {
       this._basisDraft[el.dataset.basisField] = el.value;
       this._basisPreview = null;

@@ -83,3 +83,12 @@ def test_battery_initialization_is_admin_only_and_preserves_chart_toggles():
     assert 'preview_token:' in js
     assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_initialize_battery' in ws
     assert 'this._chartSeries = {};' not in js
+
+
+def test_ac_cashflow_is_opt_in_admin_only_and_keeps_internal_profit():
+    js = (INTEGRATION / "frontend" / "energy-cost-tracker-panel.js").read_text()
+    ws = (INTEGRATION / "websocket.py").read_text()
+    assert "energy_cost_tracker/battery/cashflow/configure" in js
+    assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_configure_cashflow' in ws
+    assert "cf.total?.net_return" in js
+    assert "Internal battery accounting" in js

@@ -293,3 +293,78 @@ def test_current_initialization_requires_fresh_unchanged_preview(tmp_path, monke
         assert runtime.inventory.basis_known
 
     asyncio.run(scenario())
+
+
+def test_ac_cashflow_does_not_require_known_internal_inventory(tmp_path):
+    runtime, states, start = _live_runtime(tmp_path)
+    runtime.inventory.basis_known = False
+    profile = {"id": "p1", "start_ts": 1796338800, "start_date": "2026-12-04",
+               "timezone": "Europe/Amsterdam"}
+    runtime.ledger._activate_cashflow_profile(profile)
+    runtime.ledger._append_cashflow(profile, [{
+        "start_ts": profile["start_ts"], "end_ts": profile["start_ts"]+900,
+        "local_day":"2026-12-04", "samples":15, "charge_kwh":0.1, "discharge_kwh":1.0,
+        "charge_cost":0.03, "discharge_value":0.5,
+        "missing_charge_kwh":0, "missing_discharge_kwh":0,
+        "missing_charge_cost":0, "missing_discharge_value":0,
+    }])
+    async def scenario():
+        await runtime.cashflow.async_load()
+        await runtime.async_refresh_summary()
+        assert runtime.summary["battery_cashflow"]["total"]["net_return"] == pytest.approx(0.47)
+        assert not runtime.inventory.basis_known
+        await runtime.cashflow.async_disable()
+        assert await runtime.cashflow.async_summary(start) is None
+        assert runtime.ledger._cashflow_cursor(profile) == profile["start_ts"] + 900
+    asyncio.run(scenario())
+
+
+def test_recorder_adapter_reads_exact_boundary_and_normalizes_units(monkeypatch):
+    module = sys.modules[f"{RUNTIME.__package__}.cashflow_runtime"]
+    start = 1796338800
+    history_module = ModuleType("homeassistant.components.recorder.history")
+    # Emulate Recorder's strict start/end queries and synthetic start state.
+    energy = {
+        "sensor.c": [(start-60, 10.0), (start, 11.0), (start+900, 12.0),
+                     (start+1800, 13.0)],
+        "sensor.d": [(start-60, 20.0)],
+        "sensor.gi": [(start-60, 100.0)],
+        "sensor.ge": [(start-60, 50.0)],
+    }
+    prices = {"sensor.tariff": [(start-60, 0.25)]}
+
+    def fake_history(hass, begin, end, **kwargs):
+        assert kwargs["include_start_time_state"]
+        assert not kwargs["minimal_response"]
+        assert not kwargs["no_attributes"]
+        a, b = begin.timestamp(), end.timestamp()
+        result = {}
+        for key in kwargs["entity_ids"]:
+            points = (energy | prices)[key]
+            prior = [point for point in points if point[0] < a]
+            selected = ([(a, prior[-1][1])] if prior else []) + [
+                point for point in points if a < point[0] < b
+            ]
+            result[key] = [
+                SimpleNamespace(state=str(value),
+                    last_updated=datetime.fromtimestamp(ts, timezone.utc),
+                    attributes={"unit_of_measurement": "EUR/kWh" if key in prices else "kWh"})
+                for ts, value in selected
+            ]
+        return result
+
+    history_module.get_significant_states = fake_history
+    monkeypatch.setitem(sys.modules, "homeassistant.components.recorder.history", history_module)
+    profile = {
+        "timezone":"Europe/Amsterdam", "charge_entities":["sensor.c"], "discharge_entities":["sensor.d"],
+        "grid_import":["sensor.gi"], "grid_export":["sensor.ge"], "pv":[],
+        "import_price":"_import_price","export_price":"_export_price",
+        "import_entity":"sensor.tariff","export_entity":"sensor.tariff",
+        "import_multiplier":1.0,"export_multiplier":1.0,
+        "import_adjustment":0.0,"export_adjustment":0.0,
+    }
+    rows = module._read_and_reconstruct(None, profile, start, start+900)
+    rows += module._read_and_reconstruct(None, profile, start+900, start+1800)
+    assert [row["charge_kwh"] for row in rows] == pytest.approx([1.0, 1.0])
+    assert [row["charge_cost"] for row in rows] == pytest.approx([0.25, 0.25])
+    assert all(not row["missing_charge_cost"] for row in rows)

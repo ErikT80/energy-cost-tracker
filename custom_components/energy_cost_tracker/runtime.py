@@ -57,6 +57,7 @@ from .const import (
     QUALITY_UNKNOWN_BATTERY_BASIS,
 )
 from .ledger import Ledger
+from .cashflow_runtime import BatteryCashflow
 from .fixed_costs import fixed_cost_breakdown_for_interval, fixed_cost_for_interval, normalize_profiles
 from .periods import billing_month_bounds, billing_month_segments, billing_year_bounds, standard_periods
 
@@ -145,9 +146,11 @@ class EnergyCostRuntime:
         self._tariff_change_task: asyncio.Task[Any] | None = None
         self._pending_tariff_change_at: datetime | None = None
         self._last_ledger_boundary: datetime | None = None
+        self.cashflow = BatteryCashflow(self)
 
     async def async_start(self) -> None:
         await self.ledger.async_initialize()
+        await self.cashflow.async_load()
         await self._async_load_inventory()
         await self._async_load_pending()
         await self._async_load_degraded_battery_sources()
@@ -169,6 +172,7 @@ class EnergyCostRuntime:
         await self.async_refresh_summary()
 
     async def async_stop(self) -> None:
+        await self.cashflow.async_stop()
         while self._unsubs:
             self._unsubs.pop()()
         if self._ledger_boundary_unsub is not None:
@@ -520,6 +524,8 @@ class EnergyCostRuntime:
         if self._tariff_change_task is not None and not self._tariff_change_task.done():
             return
         await self.async_process_tick()
+        if await self.cashflow.async_update(now):
+            await self.async_refresh_summary()
 
     def _schedule_next_ledger_boundary(self) -> None:
         """Schedule an aligned persistent-ledger boundary."""
@@ -1230,6 +1236,7 @@ class EnergyCostRuntime:
                 _LOGGER.warning("Invalid battery investment start date: %r", investment_start)
         self.summary = {
             "periods": summaries,
+            "battery_cashflow": await self.cashflow.async_summary(now),
             "battery_inventory": {
                 "energy_kwh": self.inventory.energy_kwh,
                 "cost_basis": self.inventory.cost_basis,
