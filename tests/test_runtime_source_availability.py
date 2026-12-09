@@ -262,3 +262,34 @@ def test_outage_grid_accounting_continues_and_soc_cannot_clear_basis(tmp_path, m
         assert runtime.inventory.basis_known
         assert runtime.inventory.energy_kwh == 0.0
     asyncio.run(scenario())
+
+
+def test_current_initialization_requires_fresh_unchanged_preview(tmp_path, monkeypatch):
+    runtime, states, start = _live_runtime(tmp_path)
+    runtime.inventory.basis_known = False
+    now = [start + timedelta(minutes=1)]
+    monkeypatch.setattr(RUNTIME.dt_util, "utcnow", lambda: now[0])
+    monkeypatch.setattr(RUNTIME.dt_util, "now", lambda: now[0])
+
+    async def scenario():
+        preview = await runtime.async_repair_battery_basis("", 1.5, 0.0, False)
+        assert preview["live_inventory_initialized"]
+        assert not runtime.inventory.basis_known
+        states["sensor.bat1_charge"].state = "10.1"
+        now[0] += timedelta(minutes=1)
+        with pytest.raises(ValueError, match="preview_changed"):
+            await runtime.async_repair_battery_basis(
+                "", 1.5, 0.0, True, preview["preview_token"]
+            )
+        preview = await runtime.async_repair_battery_basis("", 1.6, 0.0, False)
+        result = await runtime.async_repair_battery_basis(
+            "", 1.6, 0.0, True, preview["preview_token"]
+        )
+        assert result["applied"]
+        assert runtime.inventory.basis_known
+        assert runtime.inventory.energy_kwh == pytest.approx(1.6)
+        assert runtime.inventory.cost_basis == 0
+        await runtime._async_load_inventory()
+        assert runtime.inventory.basis_known
+
+    asyncio.run(scenario())

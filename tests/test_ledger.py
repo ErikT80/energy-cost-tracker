@@ -3,6 +3,9 @@ from pathlib import Path
 import importlib.util
 import sys
 import sqlite3
+import json
+
+import pytest
 from zoneinfo import ZoneInfo
 
 MODULE = Path(__file__).parents[1] / "custom_components" / "energy_cost_tracker" / "ledger.py"
@@ -1004,3 +1007,163 @@ def test_battery_unavailable_note_marks_period_battery_incomplete(tmp_path):
     assert summary["net_cost"] == 0.13
     assert summary["battery_complete"] is False
     assert summary["incomplete_battery_intervals"] == 1
+
+
+# RC6: historical repair is deliberately limited to measured and valued flows.
+def _basis_repair_ledger(tmp_path):
+    ledger = mod.Ledger(None, tmp_path / "basis.db")
+    ledger._initialize()
+    ledger._set_meta("battery_inventory", '{"energy_kwh":0,"cost_basis":0,"basis_known":false}')
+    return ledger
+
+
+def _basis_row(ledger, begin_minute, end_minute, **fields):
+    start = datetime(2026, 12, 4, 23, tzinfo=timezone.utc)
+    a = start + timedelta(minutes=begin_minute)
+    b = start + timedelta(minutes=end_minute)
+    row = {
+        "start_ts": a.isoformat(), "end_ts": b.isoformat(),
+        "seconds": (b - a).total_seconds(), "quality": "exact",
+        "battery_charge_cost": 0.0, "battery_discharge_value": 0.0,
+        "battery_discharge_cost_basis": 0.0, "battery_profit": 0.0,
+        "grid_import_kwh": 0.1, "grid_export_kwh": 0.02,
+        "import_cost": 0.03, "export_revenue": 0.004,
+        "fixed_cost": 0.001, "net_cost": 0.027,
+        "pv_value": 0.012, **fields,
+    }
+    ledger._set_meta("last_tick", b.isoformat())
+    return ledger._insert_interval(row)
+
+
+def _unknown_discharge(ledger, begin, end, kwh=1.0, value=0.4):
+    return _basis_row(ledger, begin, end,
+        battery_discharge_kwh=kwh, battery_discharge_value=value,
+        battery_discharge_cost_basis=None, battery_profit=None,
+        quality="unknown_battery_basis", notes="battery_cost_basis_incomplete")
+
+
+def _basis_rows(ledger):
+    with ledger._connection() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM ledger ORDER BY id")]
+
+
+def test_free_opening_stock_is_not_free_later_charging(tmp_path):
+    ledger = _basis_repair_ledger(tmp_path)
+    start = "2026-12-04T23:00:00+00:00"
+    _basis_row(ledger, -15, 0, battery_profit=0.6)
+    _unknown_discharge(ledger, 0, 15, kwh=1.0, value=0.4)
+    _basis_row(ledger, 15, 30, battery_charge_kwh=1.0, battery_charge_cost=0.2)
+    _unknown_discharge(ledger, 30, 45, kwh=1.0, value=0.4)
+    before = _basis_rows(ledger)
+    preview = ledger._repair_battery_basis(start, 1.0, 0.0, False, True)
+    assert preview["repaired_intervals"] == 2
+    assert preview["live_inventory_initialized"]
+    assert preview["remaining_energy_kwh"] == 0
+    assert _basis_rows(ledger) == before
+    assert not json.loads(ledger._get_meta("battery_inventory"))["basis_known"]
+
+    result = ledger._repair_battery_basis(start, 1.0, 0.0, True, True)
+    assert result["repaired_intervals"] == 2
+    assert result["applied"]
+    rows = _basis_rows(ledger)
+    assert rows[0] == before[0]
+    assert rows[1]["battery_profit"] == pytest.approx(0.4)
+    assert rows[3]["battery_profit"] == pytest.approx(0.2)
+    assert rows[3]["battery_discharge_cost_basis"] == pytest.approx(0.2)
+    assert rows[3]["quality"] == "reconstructed"
+    for old, new in zip(before, rows):
+        assert {k: v for k, v in old.items() if k not in (
+            "battery_profit", "battery_discharge_cost_basis", "quality", "notes"
+        )} == {k: v for k, v in new.items() if k not in (
+            "battery_profit", "battery_discharge_cost_basis", "quality", "notes"
+        )}
+    assert json.loads(ledger._get_meta("battery_inventory")) == {
+        "energy_kwh": 0.0, "cost_basis": 0.0, "basis_known": True
+    }
+    with ledger._connection() as conn:
+        originals = conn.execute(
+            "SELECT original_basis,original_profit,original_quality FROM battery_basis_audit ORDER BY ledger_id"
+        ).fetchall()
+    assert [tuple(x) for x in originals] == [(None, None, "unknown_battery_basis")] * 2
+    assert ledger._repair_battery_basis(start, 1.0, 0.0, True, True)["repaired_intervals"] == 0
+
+
+def test_replay_does_not_invent_energy_in_missing_intervals(tmp_path):
+    ledger = _basis_repair_ledger(tmp_path)
+    start = "2026-12-04T23:00:00+00:00"
+    _unknown_discharge(ledger, 0, 15, kwh=0.5)
+    _basis_row(ledger, 15, 30, quality="estimated", notes="battery_energy_unavailable",
+        battery_charge_cost=None, battery_discharge_value=None,
+        battery_discharge_cost_basis=None, battery_profit=None)
+    _unknown_discharge(ledger, 30, 45, kwh=0.5)
+    _basis_row(ledger, 45, 60, battery_discharge_kwh=0.1,
+        battery_discharge_value=0.04, battery_discharge_cost_basis=0.02, battery_profit=0.02)
+    before = _basis_rows(ledger)
+    result = ledger._repair_battery_basis(start, 1.0, 0.0, True, True)
+    assert result["repaired_intervals"] == 1
+    assert result["unresolved_intervals"] == 2
+    assert result["unavailable_intervals"] == 1
+    assert result["first_blocker"]["reason"] == "missing_battery_measurements"
+    assert not result["live_inventory_initialized"]
+    assert _basis_rows(ledger)[1:] == before[1:]
+    assert not json.loads(ledger._get_meta("battery_inventory"))["basis_known"]
+
+
+def test_replay_can_resume_at_explicit_healthy_empty_checkpoint(tmp_path):
+    ledger = _basis_repair_ledger(tmp_path)
+    start = "2026-12-04T23:00:00+00:00"
+    _basis_row(ledger, 0, 15, quality="estimated", notes="battery_energy_unavailable",
+        battery_profit=None)
+    _basis_row(ledger, 15, 16, notes="battery_empty_reconciled")
+    _basis_row(ledger, 16, 30, battery_charge_kwh=1.0, battery_charge_cost=-0.1)
+    _unknown_discharge(ledger, 30, 45, kwh=0.5, value=0.2)
+    result = ledger._repair_battery_basis(start, 0.0, 0.0, True, True)
+    assert result["unresolved_intervals"] == 1
+    assert result["repaired_intervals"] == 1
+    assert result["remaining_energy_kwh"] == pytest.approx(0.5)
+    assert result["remaining_cost_basis"] == pytest.approx(-0.05)
+    assert _basis_rows(ledger)[-1]["battery_profit"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("reason,fields,begin", [
+    ("opening_boundary_contains_battery_activity", {"battery_charge_kwh": 1.0, "battery_charge_cost": 0.1}, -1),
+    ("unknown_intra_interval_charge_discharge_order", {"battery_charge_kwh": 1.0, "battery_discharge_kwh": 1.0}, 0),
+    ("insufficient_opening_energy", {"battery_discharge_kwh": 2.0, "battery_profit": None}, 0),
+    ("missing_charge_cost", {"battery_charge_kwh": 1.0, "battery_charge_cost": None}, 0),
+    ("missing_or_overlapping_intervals", {}, 5),
+])
+def test_replay_stops_on_ambiguous_evidence(tmp_path, reason, fields, begin):
+    ledger = _basis_repair_ledger(tmp_path)
+    _basis_row(ledger, begin, 15, **fields)
+    result = ledger._repair_battery_basis("2026-12-04T23:00:00+00:00", 1.0, 0.0, False, True)
+    assert result["first_blocker"]["reason"] == reason
+    assert not result["live_inventory_initialized"]
+
+
+def test_current_seed_is_audited_and_does_not_overwrite_known_inventory(tmp_path):
+    ledger = _basis_repair_ledger(tmp_path)
+    _unknown_discharge(ledger, 0, 15)
+    before = _basis_rows(ledger)
+    result = ledger._repair_battery_basis(None, 1.2, 0.25, True, True)
+    assert result["live_inventory_initialized"]
+    assert _basis_rows(ledger) == before
+    inventory = json.loads(ledger._get_meta("battery_inventory"))
+    assert inventory["energy_kwh"] == pytest.approx(1.2)
+    assert inventory["cost_basis"] == pytest.approx(0.3)
+    assert inventory["basis_known"]
+    assert ledger._recent_events(1)[0]["event_type"] == "battery_basis_initialized"
+    with pytest.raises(ValueError, match="current_basis_already_known"):
+        ledger._repair_battery_basis(None, 5.0, 0.0, True, True)
+
+
+def test_replay_honors_historical_counter_reset_events(tmp_path):
+    ledger = _basis_repair_ledger(tmp_path)
+    _basis_row(ledger, 0, 15, battery_charge_kwh=1.0, battery_charge_cost=0.2,
+        quality="reconstructed")
+    _unknown_discharge(ledger, 15, 30)
+    ledger._add_event("2026-12-04T23:10:00+00:00", "counter_reset",
+                      "battery_charge:sensor.battery", {"previous": 10, "current": 0.1})
+    result = ledger._repair_battery_basis("2026-12-04T23:00:00+00:00", 0.0, 0.0, True, True)
+    assert result["first_blocker"]["reason"] == "battery_counter_discontinuity"
+    assert result["repaired_intervals"] == 0
+    assert not result["live_inventory_initialized"]

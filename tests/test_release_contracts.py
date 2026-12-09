@@ -74,3 +74,12 @@ def test_battery_investment_start_is_optional_and_scopes_only_payback():
     assert 'id="batteryInvestmentStart"' in js
     assert 'payload.battery_investment_start' in js
     assert 'this.period("battery_investment") : this.period("total")' in js
+
+
+def test_battery_initialization_is_admin_only_and_preserves_chart_toggles():
+    js = (INTEGRATION / "frontend" / "energy-cost-tracker-panel.js").read_text()
+    ws = (INTEGRATION / "websocket.py").read_text()
+    assert 'energy_cost_tracker/battery/initialize' in js
+    assert 'preview_token:' in js
+    assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_initialize_battery' in ws
+    assert 'this._chartSeries = {};' not in js

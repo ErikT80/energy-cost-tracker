@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -1176,6 +1177,227 @@ class Ledger:
 
     async def async_interval_bounds(self, start: str, end: str) -> list[dict[str, str]]:
         return await self._async_run(self._interval_bounds, start, end)
+
+    def _repair_battery_basis(
+        self, start_ts: str | None, energy: float, price: float, apply: bool,
+        allow_live_seed: bool,
+    ) -> dict[str, Any]:
+        """Preview or repair unknown battery money only; never change measured flows.
+
+        A historical seed is a user-supplied opening stock, not an exemption from
+        later charge costs. At a gap, reset, ambiguous mixed-direction row or
+        contradictory known valuation, stop propagating the reconstructed basis.
+        The old ledger cannot recover meter deltas discarded by older releases.
+        """
+        if not math.isfinite(energy) or energy < 0 or not math.isfinite(price):
+            raise ValueError("invalid_opening_inventory")
+        if not math.isfinite(energy * price):
+            raise ValueError("invalid_opening_inventory")
+
+        eps = 1e-8
+        cost = energy * price
+        opening_energy, opening_cost = energy, cost
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            # Serialize preview/application with other ledger operations; applying
+            # derived values and the matching inventory is one SQLite transaction.
+            if apply:
+                conn.execute("BEGIN IMMEDIATE")
+            existing_raw = conn.execute(
+                "SELECT value FROM meta WHERE key='battery_inventory'"
+            ).fetchone()
+            existing = json.loads(existing_raw[0]) if existing_raw else {}
+            last_raw = conn.execute("SELECT value FROM meta WHERE key='last_tick'").fetchone()
+            last_tick = last_raw[0] if last_raw else None
+            if not last_tick:
+                raise ValueError("no_meter_baseline")
+
+            def stamp(value: str) -> datetime:
+                dt = datetime.fromisoformat(value)
+                if dt.tzinfo is None:
+                    raise ValueError("invalid_timestamp")
+                return dt.astimezone(timezone.utc)
+
+            known = True
+            unresolved = 0
+            unavailable = 0
+            updates: list[tuple] = []
+            scanned = 0
+            first_blocker = None
+            if start_ts is not None:
+                start = stamp(start_ts)
+                if start >= stamp(last_tick):
+                    raise ValueError("start_after_last_sample")
+                cursor = start
+                # RC4/RC5 recorded counter resets, corrections and re-baselines
+                # independently of row notes. Treat these as gaps too: zero or
+                # reconstructed deltas are not proof of coherent battery motion.
+                meter_events = iter(conn.execute("""
+                    SELECT ts FROM events
+                    WHERE ts >= ? AND ts <= ?
+                      AND (source_key LIKE 'battery_charge:%' OR source_key LIKE 'battery_discharge:%')
+                      AND event_type IN ('counter_reset','negative_correction','source_changed',
+                                         'source_recovered_rebaseline','source_rebaseline')
+                    ORDER BY ts
+                """, (start_ts, last_tick)))
+                meter_event = next(meter_events, None)
+                rows = conn.execute(
+                    "SELECT * FROM ledger WHERE end_ts > ? ORDER BY start_ts,end_ts,id",
+                    (start_ts,),
+                )
+                for row in rows:
+                    scanned += 1
+                    notes = set(str(row["notes"] or "").split(",")) - {""}
+                    a, b = stamp(row["start_ts"]), stamp(row["end_ts"])
+                    bc, bd = float(row["battery_charge_kwh"]), float(row["battery_discharge_kwh"])
+                    charge_cost = row["battery_charge_cost"]
+                    discharge_value = row["battery_discharge_value"]
+                    old_basis, old_profit = row["battery_discharge_cost_basis"], row["battery_profit"]
+                    loss = float(row["battery_loss_cost"] or 0)
+                    reason = None
+                    if a > cursor + timedelta(seconds=1) or (a < cursor and (a >= start or scanned > 1)):
+                        reason = "missing_or_overlapping_intervals"
+                    if b <= a or b > stamp(last_tick):
+                        reason = "invalid_interval_bounds"
+                    if a < start and (bc > eps or bd > eps or abs(loss) > eps):
+                        reason = "opening_boundary_contains_battery_activity"
+                    if "battery_energy_unavailable" in notes:
+                        unavailable += 1
+                        reason = "missing_battery_measurements"
+                    while meter_event is not None and stamp(meter_event["ts"]) <= b:
+                        if stamp(meter_event["ts"]) >= start:
+                            reason = reason or "battery_counter_discontinuity"
+                        meter_event = next(meter_events, None)
+                    if row["quality"] == "estimated" and (bc > eps or bd > eps):
+                        reason = "estimated_energy_interval"
+                    if bc > eps and bd > eps:
+                        reason = "unknown_intra_interval_charge_discharge_order"
+                    if abs(loss) > eps:
+                        reason = "historical_empty_reconciliation"
+                    if not all(math.isfinite(x) and x >= 0 for x in (bc, bd)):
+                        reason = "invalid_energy"
+                    if bc > eps and (charge_cost is None or not math.isfinite(float(charge_cost))):
+                        reason = "missing_charge_cost"
+                    if reason is None and known:
+                        if bc > eps:
+                            energy += bc
+                            cost += float(charge_cost)
+                        if bd > energy + eps:
+                            reason = "insufficient_opening_energy"
+                        elif bd > eps:
+                            basis = cost * min(1.0, bd / energy)
+                            energy = max(0.0, energy - bd)
+                            cost -= basis
+                            if energy <= eps:
+                                energy = cost = 0.0
+                            # Do not silently replace any previously known valuation.
+                            if old_basis is not None and not math.isclose(
+                                float(old_basis), basis, rel_tol=1e-7, abs_tol=1e-7
+                            ):
+                                reason = "conflicting_known_cost_basis"
+                            elif discharge_value is not None and math.isfinite(float(discharge_value)):
+                                profit = float(discharge_value) - basis
+                                if old_profit is not None and not math.isclose(
+                                    float(old_profit), profit, rel_tol=1e-7, abs_tol=1e-7
+                                ):
+                                    reason = "conflicting_known_profit"
+                                elif old_profit is None and a >= start:
+                                    quality = row["quality"]
+                                    if quality in ("exact", "unknown_battery_basis"):
+                                        quality = "reconstructed"
+                                    new_notes = sorted(
+                                        (notes - {"battery_cost_basis_incomplete"}) | {"battery_basis_replayed"}
+                                    )
+                                    updates.append((basis, profit, quality, ",".join(new_notes), int(row["id"])))
+                    if reason is not None:
+                        if first_blocker is None:
+                            first_blocker = {"ts": row["start_ts"], "reason": reason}
+                        known = False
+                    if "battery_energy_unavailable" in notes or (old_profit is None and bd > eps):
+                        if not updates or updates[-1][-1] != row["id"]:
+                            unresolved += 1
+                    # RC6 writes this only at a separately committed, healthy,
+                    # physically empty endpoint. Earlier RCs did not record it.
+                    if ("battery_empty_reconciled" in notes
+                            and "battery_energy_unavailable" not in notes
+                            and b > a and b <= stamp(last_tick) and bc <= 1e-6):
+                        energy = cost = 0.0
+                        known = True
+                    cursor = max(cursor, b)
+                if scanned == 0 or cursor < stamp(last_tick) - timedelta(seconds=1):
+                    known = False
+                    if first_blocker is None:
+                        first_blocker = {"ts": cursor.isoformat(), "reason": "missing_ledger_coverage"}
+
+            # Historical replay is not permission to overwrite an established
+            # live inventory. For an explicit current seed the user provides
+            # the entire currently usable AC-accounting stock.
+            live_seed = bool(
+                allow_live_seed and known and not bool(existing.get("basis_known", False))
+            )
+            if start_ts is None and not live_seed:
+                raise ValueError("current_basis_already_known_or_unavailable")
+            result = {
+                "start_ts": start_ts or last_tick,
+                "mode": "history" if start_ts is not None else "current",
+                "opening_energy_kwh": opening_energy,
+                "opening_cost_basis": opening_cost,
+                "scanned_intervals": scanned,
+                "repaired_intervals": len(updates),
+                "unresolved_intervals": unresolved,
+                "unavailable_intervals": unavailable,
+                "replay_basis_known": known,
+                "remaining_energy_kwh": energy if known else None,
+                "remaining_cost_basis": cost if known else None,
+                "first_blocker": first_blocker,
+                "live_inventory_initialized": live_seed,
+                "applied": apply,
+            }
+            if not apply:
+                return result
+            # Preserve the original derived values per changed interval, including
+            # notes and quality. Raw energy, tariffs, PV and net cost are untouched.
+            event = conn.execute(
+                "INSERT INTO events(ts,event_type,source_key,details) VALUES(?,?,?,?)",
+                (now, "battery_basis_initialized", "battery_inventory", json.dumps({
+                    **result, "previous_inventory": existing,
+                })),
+            )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS battery_basis_audit (
+                    event_id INTEGER NOT NULL,
+                    ledger_id INTEGER NOT NULL,
+                    original_basis REAL,
+                    original_profit REAL,
+                    original_quality TEXT NOT NULL,
+                    original_notes TEXT,
+                    PRIMARY KEY(event_id, ledger_id)
+                )
+            """)
+            for update in updates:
+                conn.execute("""
+                    INSERT INTO battery_basis_audit
+                    SELECT ?, id, battery_discharge_cost_basis, battery_profit, quality, notes
+                    FROM ledger WHERE id=?
+                """, (int(event.lastrowid), update[-1]))
+                conn.execute("""
+                    UPDATE ledger SET battery_discharge_cost_basis=?, battery_profit=?,
+                        quality=?, notes=? WHERE id=?
+                """, update)
+            if live_seed:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('battery_inventory',?)",
+                    (json.dumps({"energy_kwh": energy, "cost_basis": cost, "basis_known": True}),),
+                )
+            return result
+
+    async def async_repair_battery_basis(
+        self, start_ts: str | None, energy: float, price: float, apply: bool,
+        allow_live_seed: bool,
+    ) -> dict[str, Any]:
+        return await self._async_run(
+            self._repair_battery_basis, start_ts, energy, price, apply, allow_live_seed
+        )
 
     def _fixed_cost_rows(self) -> list[dict[str, Any]]:
         """Return only fields needed for deterministic fixed-cost repair."""
