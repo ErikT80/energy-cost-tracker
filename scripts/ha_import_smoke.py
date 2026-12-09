@@ -14,6 +14,8 @@ MODULES = (
     "custom_components.energy_cost_tracker",
     "custom_components.energy_cost_tracker.access",
     "custom_components.energy_cost_tracker.accounting",
+    "custom_components.energy_cost_tracker.cashflow",
+    "custom_components.energy_cost_tracker.cashflow_runtime",
     "custom_components.energy_cost_tracker.accumulator",
     "custom_components.energy_cost_tracker.backup",
     "custom_components.energy_cost_tracker.config_flow",

@@ -2,7 +2,7 @@
 
 Energy Cost Tracker is a local-first Home Assistant custom integration for detailed electricity cost accounting. It combines cumulative grid/PV/battery meters with dynamic import/export prices, dated fixed costs and supplier billing periods, and stores the resulting financial history in a dedicated local SQLite ledger.
 
-> **Release candidate: 0.1.0-rc.6.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
+> **Release candidate: 0.1.0-rc.7.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
 
 ## Highlights
 
@@ -185,3 +185,12 @@ In **Settings → Initialize battery accounting** (administrator only), enter th
 - Old ledger gaps (including energy discarded during RC4 counter re-baselines) cannot be recovered from ECT's interval rows alone. No automatic Home Assistant Recorder backfill is performed. Earlier releases also did not record every empty checkpoint. Historical reconstruction is conservative, not a guarantee of full recovery. When a replay cannot establish the live basis, wait for a valid empty SOC observation or explicitly initialize the real current inventory.
 
 The investment start date remains an independent display filter. Initializing accounting does not change it.
+
+
+### AC battery cashflow (optional)
+
+For accurate economic tracking, configure external bidirectional cumulative AC energy meters for each battery in **Settings → Battery AC cashflow**. Keep the existing internal battery energy counters and SOC settings for the separate inventory/weighted-average realized-profit model. Select the local start date, enter the cumulative import (charge including standby) and export (discharge) entity IDs, and confirm the configuration. The recorded Home Assistant history is read in bounded chunks and processed through the last completed quarter after a short Recorder lag. It continues automatically on the accounting schedule and resumes from the committed cursor after restart. Recorder must contain the configured AC, grid, PV and tariff history. No private meter history is sent outside Home Assistant.
+
+The AC tab reports measured AC import/export kWh, input costs (including standby and conversion losses on the measured AC side), output value (avoided purchase or actual sale at historical tariffs), and net cash return = output value minus input costs. The investment progress uses this net cash return from the AC start date when enabled; the original investment date and internal realized-profit calculation remain separate. A zero-cost initial stock needs no artificial monetary entry in this cashflow model. Charging before the selected start is excluded. It is not weighted-average realized profit, and a negative daily result during charging is normal.
+
+Valuation uses recorded cumulative states and tariffs at minute and tariff-change boundaries, using the existing PV/home/grid flow-allocation convention when prices differ. This is an estimate based on asynchronous sensors, not revenue-grade metering. Unknown states, resets or missing history are flagged; only known subtotals are displayed. Historical configurations with different grid/PV or tariff definitions are refused rather than silently repriced. The original ledger, source states, PV/net invoice values and old internal profit remain untouched. Reconfiguring activates a separate profile while retaining previous calculated rows. No automatic reconstruction of purged Recorder history is possible. The new schema adds a separate AC table; back up before updating, and restore the pre-update backup if downgrading.

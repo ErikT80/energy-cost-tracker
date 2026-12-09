@@ -293,3 +293,27 @@ def test_current_initialization_requires_fresh_unchanged_preview(tmp_path, monke
         assert runtime.inventory.basis_known
 
     asyncio.run(scenario())
+
+
+def test_ac_cashflow_does_not_require_known_internal_inventory(tmp_path):
+    runtime, states, start = _live_runtime(tmp_path)
+    runtime.inventory.basis_known = False
+    profile = {"id": "p1", "start_ts": 1796338800, "start_date": "2026-12-04",
+               "timezone": "Europe/Amsterdam"}
+    runtime.ledger._activate_cashflow_profile(profile)
+    runtime.ledger._append_cashflow(profile, [{
+        "start_ts": profile["start_ts"], "end_ts": profile["start_ts"]+900,
+        "local_day":"2026-12-04", "samples":15, "charge_kwh":0.1, "discharge_kwh":1.0,
+        "charge_cost":0.03, "discharge_value":0.5,
+        "missing_charge_kwh":0, "missing_discharge_kwh":0,
+        "missing_charge_cost":0, "missing_discharge_value":0,
+    }])
+    async def scenario():
+        await runtime.cashflow.async_load()
+        await runtime.async_refresh_summary()
+        assert runtime.summary["battery_cashflow"]["total"]["net_return"] == pytest.approx(0.47)
+        assert not runtime.inventory.basis_known
+        await runtime.cashflow.async_disable()
+        assert await runtime.cashflow.async_summary(start) is None
+        assert runtime.ledger._cashflow_cursor(profile) == profile["start_ts"] + 900
+    asyncio.run(scenario())

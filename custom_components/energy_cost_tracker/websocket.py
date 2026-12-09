@@ -225,6 +225,34 @@ async def websocket_initialize_battery(hass, connection, msg) -> None:
     connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/battery/cashflow/configure",
+    vol.Required("start_date"): str,
+    vol.Required("charge_entities"): [str],
+    vol.Required("discharge_entities"): [str],
+    vol.Optional("enabled", default=True): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_configure_cashflow(hass, connection, msg) -> None:
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_loaded", "Energy Cost Tracker is not loaded")
+        return
+    try:
+        if msg["enabled"]:
+            await runtime.cashflow.async_configure(
+                msg["start_date"], msg["charge_entities"], msg["discharge_entities"]
+            )
+        else:
+            await runtime.cashflow.async_disable()
+    except ValueError as err:
+        connection.send_error(msg["id"], str(err), str(err))
+        return
+    await runtime.async_refresh_summary()
+    connection.send_result(msg["id"], runtime.summary.get("battery_cashflow"))
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/battery/mark_empty"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -432,5 +460,6 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_update_fixed_costs)
     websocket_api.async_register_command(hass, websocket_mark_battery_empty)
     websocket_api.async_register_command(hass, websocket_initialize_battery)
+    websocket_api.async_register_command(hass, websocket_configure_cashflow)
     websocket_api.async_register_command(hass, websocket_access_users)
     websocket_api.async_register_command(hass, websocket_update_access)

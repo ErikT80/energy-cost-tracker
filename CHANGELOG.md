@@ -6,6 +6,17 @@ The project follows [Semantic Versioning](https://semver.org/). While the integr
 
 ## [Unreleased]
 
+## [0.1.0-rc.7] - 2026-12-09
+
+### Added
+- Optional AC-side battery financial tracking with separate charge/discharge cumulative meters, dated Recorder backfill and incremental restart-safe processing.
+- AC net return (discharge value less all measured input costs including standby), daily subtotals and investment progress independent of internal cost-basis availability.
+- Explicit missing-measurement counts, coverage/progress indicators and separate immutable-profile AC accounting table (schema 3).
+
+### Safety
+- Preserve existing internal weighted-average accounting, all original ledger rows, tariffs, net and PV calculations. The new AC ledger is an estimate using recorded states and existing flow attribution; missing history is not fabricated.
+- Recorder backfill uses bounded reads and rejects known historical meter/tariff config changes. No change to existing configurations without admin opt-in.
+
 ## [0.1.0-rc.6] - 2026-12-09
 
 ### Added
