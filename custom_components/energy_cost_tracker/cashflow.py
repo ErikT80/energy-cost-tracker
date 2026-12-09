@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 from .accounting import BatteryInventory, EnergyFrame, Prices, allocate_and_value
 
 FIELDS = ("charge_kwh", "discharge_kwh", "charge_cost", "discharge_value")
+FLOW_FIELDS = ("charge_from_solar_kwh", "charge_from_grid_kwh",
+               "discharge_to_home_kwh", "discharge_to_grid_kwh")
 QUARTER = 900
 SAMPLE = 60
 EPS = 1e-8
@@ -98,6 +100,8 @@ def reconstruct(
             "samples": 0,
             **{name: 0.0 for name in FIELDS},
             **{"missing_" + name: 0 for name in FIELDS},
+            **{name: 0.0 for name in FLOW_FIELDS},
+            **{"missing_" + name: 0 for name in FLOW_FIELDS},
         }
         for a, b in zip(cuts, cuts[1:]):
             if b <= a:
@@ -108,24 +112,33 @@ def reconstruct(
             price_i, price_e = ip.at(a), ep.at(a)
             cc = 0.0 if bc == 0 else None
             dv = 0.0 if bd == 0 else None
+            allocation = None
+            if bc is not None and bd is not None and (bc > EPS or bd > EPS):
+                gi = _sum_deltas(series, profile["grid_import"], a, b)
+                ge = _sum_deltas(series, profile["grid_export"], a, b)
+                pv = _sum_deltas(series, profile["pv"], a, b)
+                if gi is not None and ge is not None and pv is not None:
+                    allocation = allocate_and_value(
+                        EnergyFrame(gi, ge, pv, bc, bd),
+                        Prices(price_i, price_e), BatteryInventory(),
+                    )
             if price_i is not None and price_e is not None and abs(price_i - price_e) < 1e-12:
                 # Equal tariffs make flow attribution irrelevant to this value.
                 if bc is not None:
                     cc = bc * price_i
                 if bd is not None:
                     dv = bd * price_e
-            elif bc is not None and bd is not None and (bc > EPS or bd > EPS):
-                gi = _sum_deltas(series, profile["grid_import"], a, b)
-                ge = _sum_deltas(series, profile["grid_export"], a, b)
-                pv = _sum_deltas(series, profile["pv"], a, b)
-                if gi is not None and ge is not None and pv is not None:
-                    value = allocate_and_value(
-                        EnergyFrame(gi, ge, pv, bc, bd),
-                        Prices(price_i, price_e),
-                        BatteryInventory(),
-                    )
-                    cc, dv = value.battery_charge_cost, value.battery_discharge_value
-            for key, value in zip(FIELDS, (bc, bd, cc, dv)):
+            elif allocation is not None:
+                cc, dv = allocation.battery_charge_cost, allocation.battery_discharge_value
+            # Attribution is independent of tariffs, including equal tariffs.
+            # Zero measured flow is known even if the other meters are missing.
+            flows = (
+                allocation.pv_to_battery if allocation else (0.0 if bc == 0 else None),
+                allocation.grid_to_battery if allocation else (0.0 if bc == 0 else None),
+                allocation.battery_to_house if allocation else (0.0 if bd == 0 else None),
+                allocation.battery_to_grid if allocation else (0.0 if bd == 0 else None),
+            )
+            for key, value in zip(FIELDS + FLOW_FIELDS, (bc, bd, cc, dv, *flows)):
                 if value is None or not math.isfinite(value):
                     row["missing_" + key] += 1
                 else:

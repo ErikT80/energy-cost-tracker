@@ -2,7 +2,7 @@
 
 Energy Cost Tracker is a local-first Home Assistant custom integration for detailed electricity cost accounting. It combines cumulative grid/PV/battery meters with dynamic import/export prices, dated fixed costs and supplier billing periods, and stores the resulting financial history in a dedicated local SQLite ledger.
 
-> **Release candidate: 0.1.0-rc.7.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
+> **Release candidate: 0.1.0-rc.8.** The feature set is frozen for the first public release. This release candidate is intended for backup/restore, invoice-reconciliation and multi-installation validation before `v0.1.0`.
 
 ## Highlights
 
@@ -194,3 +194,11 @@ For accurate economic tracking, configure external bidirectional cumulative AC e
 The AC tab reports measured AC import/export kWh, input costs (including standby and conversion losses on the measured AC side), output value (avoided purchase or actual sale at historical tariffs), and net cash return = output value minus input costs. The investment progress uses this net cash return from the AC start date when enabled; the original investment date and internal realized-profit calculation remain separate. A zero-cost initial stock needs no artificial monetary entry in this cashflow model. Charging before the selected start is excluded. It is not weighted-average realized profit, and a negative daily result during charging is normal.
 
 Valuation uses recorded cumulative states and tariffs at minute and tariff-change boundaries, using the existing PV/home/grid flow-allocation convention when prices differ. This is an estimate based on asynchronous sensors, not revenue-grade metering. Unknown states, resets or missing history are flagged; only known subtotals are displayed. Historical configurations with different grid/PV or tariff definitions are refused rather than silently repriced. The original ledger, source states, PV/net invoice values and old internal profit remain untouched. Reconfiguring activates a separate profile while retaining previous calculated rows. No automatic reconstruction of purged Recorder history is possible. The new schema adds a separate AC table; back up before updating, and restore the pre-update backup if downgrading.
+
+#### AC charts and energy-flow attribution (RC8)
+
+When AC cashflow is enabled, the Battery and financial Overview charts use the stored AC data for all supported periods (year/month/day/15 minutes); the AC input/output totals, average prices, net return cards and investment progress use the same financial basis. Internal inventory and weighted realized profit are available in a separate expandable section. History and existing Home Assistant sensors retain their original internal accounting semantics. No AC value is invented before the configured start date or beyond the processed history.
+
+The Battery chart offers four optional energy-flow series: charge from solar/grid and discharge to home/grid. The tooltip also shows these quantities. Allocation is an estimate based on cumulative states sampled at minute/tariff boundaries, with PV prioritized for household use. Even when tariffs are equal, flow attribution requires the grid/PV data. Incomplete attribution is separate from monetary completeness.
+
+RC8 migrates the AC table additively to schema 4. The existing profile, totals, financial values and cursor are preserved. Missing historical attribution is filled automatically in bounded Recorder reads, only where reconstructed charge/discharge totals agree with the original AC data. If Recorder has purged those states, the splits remain unknown without invalidating the old monetary totals. Back up before upgrading; restore the pre-update backup to downgrade.

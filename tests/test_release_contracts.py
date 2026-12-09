@@ -92,3 +92,16 @@ def test_ac_cashflow_is_opt_in_admin_only_and_keeps_internal_profit():
     assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_configure_cashflow' in ws
     assert "cf.total?.net_return" in js
     assert "Internal battery accounting" in js
+
+
+def test_ac_display_charts_and_kpis_use_same_cashflow_without_legacy_fallback():
+    js = (INTEGRATION / "frontend" / "energy-cost-tracker-panel.js").read_text()
+    assert 'this.displayChart("overview")' in js
+    assert 'const chart = this.displayChart(kind);' in js
+    assert 'battery_profit:r.net_return' in js
+    assert 'battery_profit:null' in js
+    assert 'this.cashflowMoney(cf.month,"net_return")' in js
+    assert 'this.cashflowMoney(cf.today,"net_return")' in js
+    for field in ("charge_from_solar_kwh","charge_from_grid_kwh",
+                  "discharge_to_home_kwh","discharge_to_grid_kwh"):
+        assert field in js

@@ -6,6 +6,16 @@ The project follows [Semantic Versioning](https://semver.org/). While the integr
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] - 2026-12-09
+
+### Added
+- AC-based Battery and financial Overview charts for every supported period, AC average prices, daily and monthly net return, expandable internal accounting, and mobile-friendly daily breakdown.
+- Optional estimated AC flow breakdown from solar/grid and to home/grid, independent of price equality.
+- Additive schema-4 migration and bounded historical flow enrichment without changing existing AC totals or financial values.
+
+### Compatibility
+- Existing profile, start date, original ledger, invoice and internal sensors remain unchanged. Missing historical flow detail is flagged independently of AC finances.
+
 ## [0.1.0-rc.7] - 2026-12-09
 
 ### Added

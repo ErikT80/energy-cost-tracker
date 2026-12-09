@@ -234,6 +234,22 @@ class BatteryCashflow:
                     self._revision += 1
                     cursor = end
                     changed = True
+                # Enrich at most one older block per tick; current financial data
+                # always has priority. Missing/purged history stays explicitly unknown.
+                old_cursor = await self.ledger.async_cashflow_flow_cursor(profile)
+                if old_cursor is not None and not self.runtime._backup_in_progress and not self._stopped:
+                    end = min(cursor, old_cursor + CHUNK_SECONDS)
+                    if end > old_cursor:
+                        old_rows = await get_instance(self.hass).async_add_executor_job(
+                            _read_and_reconstruct, self.hass, profile, old_cursor, end
+                        )
+                        if len(old_rows) != (end - old_cursor) // QUARTER:
+                            raise ValueError("cashflow_incomplete_flow_reconstruction")
+                        if not self.runtime._backup_in_progress and not self._stopped:
+                            await self.ledger.async_backfill_cashflow_flows(profile, old_rows)
+                            self._cache = None
+                            self._revision += 1
+                            changed = True
                 self.error = None
             except Exception as err:  # Recorder failure must never stop primary ECT accounting.
                 self.error = str(err) if isinstance(err, ValueError) else "cashflow_recorder_error"

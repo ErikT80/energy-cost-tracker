@@ -949,9 +949,16 @@ class EnergyCostRuntime:
     async def async_chart_series(
         self, start: str, end: str, granularity: str, tz_name: str
     ) -> dict[str, Any]:
-        return await self.ledger.async_chart_series(
+        result = await self.ledger.async_chart_series(
             start, end, granularity, tz_name, self.pending_ledger_row
         )
+        profile = self.cashflow.profile
+        if profile is not None:
+            result["ac_cashflow"] = await self.ledger.async_cashflow_chart(
+                profile, start, end, result["granularity"], tz_name
+            )
+            result["ac_cashflow"]["profile_id"] = profile["id"]
+        return result
 
     async def _async_load_inventory(self) -> None:
         raw = await self.ledger.async_get_meta("battery_inventory")
