@@ -65,10 +65,12 @@ def _read_and_reconstruct(hass, profile: dict[str, Any], start: int, end: int) -
     ))
     price_entities = [profile["import_entity"], profile["export_entity"]]
     all_entities = sorted(set(energy_entities + price_entities))
-    # HA's history API returns the state at start plus state changes strictly
-    # inside the range. Include the exact end timestamp for contiguous chunks.
+    # HA selects the prior state strictly before the query start and changed
+    # states strictly inside the range. Query just outside both boundaries:
+    # an exact-boundary reading must become the next chunk's baseline, not
+    # disappear or get counted twice. The pure calculation only uses [start,end].
     result = get_significant_states(
-        hass, _utc(start), _utc(end) + timedelta(microseconds=1),
+        hass, _utc(start) - timedelta(microseconds=1), _utc(end) + timedelta(microseconds=1),
         entity_ids=all_entities, include_start_time_state=True,
         significant_changes_only=True, minimal_response=False, no_attributes=False,
     )
