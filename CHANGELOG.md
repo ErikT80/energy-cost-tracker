@@ -6,6 +6,14 @@ The project follows [Semantic Versioning](https://semver.org/). While the integr
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] - 2026-12-10
+
+### Added
+- Optional tracked devices with historical Recorder reconstruction, shared household energy mix, source-specific energy/cost/weighted prices, and a dedicated Devices tab using the existing period controls.
+- Independent battery output cost-basis model combining AC input cost and DC inventory; unknown cost coverage and short internal-counter outage handling.
+- Optional per-device Home Assistant entities, pause/resume and monthly cost comparison.
+- Additive schema-5 tables with independent atomic cursors. Existing invoices, ledger, AC cashflow and sensors are preserved.
+
 ## [0.1.0-rc.8] - 2026-12-09
 
 ### Added

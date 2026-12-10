@@ -1190,7 +1190,7 @@ def test_ac_cashflow_schema_migration_preserves_existing_ledger(tmp_path):
         conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
     ledger._initialize()
     assert _basis_rows(ledger) == original
-    assert ledger._get_meta("schema_version") == "4"
+    assert ledger._get_meta("schema_version") == "5"
     assert ledger._cashflow_profile() is None
 
 
@@ -1331,3 +1331,114 @@ def test_ac_chart_does_not_invent_zero_before_start(tmp_path):
                                    datetime.fromtimestamp(start,timezone.utc).isoformat(),"quarter","Europe/Amsterdam")
     assert result["rows"] == []
     assert result["total"]["net_return"] is None
+
+
+def _device_test_profile():
+    return {"start_ts":1796338800,"opening_inventory":{"energy_kwh":0,"cost_basis":0,"basis_known":True}}
+
+
+def _device_test_config(profile,id="d1",entity="sensor.device_energy"):
+    return {"id":id,"name":"Test","energy_entity":entity,"power_entity":"",
+            "start_date":"2026-12-04","start_ts":profile["start_ts"],"enabled":True,"create_sensors":False}
+
+
+def _device_mix_row(start):
+    return {"start_ts":start,"end_ts":start+900,"slices":[[start,start+900,1,1,0,.3,.1,None]],
+            "inventory":{"energy_kwh":0,"cost_basis":0,"basis_known":True}}
+
+
+def _device_row(start,**kwargs):
+    return {**dict.fromkeys(mod.DEVICE_COLUMNS,0.0),"start_ts":start,"end_ts":start+900,
+            "local_day":"2026-12-04","samples":15,"missing_energy":0,
+            "energy_kwh":1.0,"grid_kwh":.5,"solar_kwh":.5,"cost":.2,"grid_cost":.15,
+            "solar_cost":.05,"priced_kwh":1,"grid_priced_kwh":.5,"solar_priced_kwh":.5,**kwargs}
+
+
+def test_schema4_migration_preserves_all_original_accounting(tmp_path):
+    ledger=mod.Ledger(None,tmp_path/"ledger.db")
+    ledger._initialize()
+    _basis_row(ledger,0,15,battery_profit=.25)
+    original=_basis_rows(ledger)
+    ac={"id":"p1","start_ts":1796338800}
+    ledger._activate_cashflow_profile(ac)
+    ledger._append_cashflow(ac,[_cashflow_test_row(ac["start_ts"])])
+    before=ledger._cashflow_summary(ac,"2026-12-04","2026-12-01")
+    with ledger._connection() as conn:
+        for table in ("device_mix","tracked_devices","device_ledger"):
+            conn.execute("DROP TABLE "+table)
+        conn.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+    ledger._initialize()
+    assert ledger._get_meta("schema_version")=="5"
+    assert _basis_rows(ledger)==original
+    assert ledger._cashflow_summary(ac,"2026-12-04","2026-12-01")==before
+    assert ledger._device_configs()==[]
+
+
+def test_device_mix_shared_cursor_and_immutable_profiles(tmp_path):
+    ledger=mod.Ledger(None,tmp_path/"ledger.db")
+    ledger._initialize()
+    profile=_device_test_profile()
+    start=profile["start_ts"]
+    d1=_device_test_config(profile)
+    ledger._device_add(profile,d1)
+    with pytest.raises(ValueError,match="duplicate"):
+        ledger._device_add(profile,_device_test_config(profile,"d2"))
+    d2=_device_test_config(profile,"d2","sensor.other_energy")
+    ledger._device_add(profile,d2)
+    with pytest.raises(ValueError,match="profile_changed"):
+        ledger._device_add({**profile,"start_ts":start+900},_device_test_config(profile,"d3","sensor.third"))
+    ledger._device_append_mix(profile,[_device_mix_row(start),_device_mix_row(start+900)])
+    with pytest.raises(ValueError,match="noncontiguous"):
+        ledger._device_append_mix(profile,[_device_mix_row(start)])
+    assert ledger._device_read_mix(start,start+1800)[0]["slices"]==_device_mix_row(start)["slices"]
+    ledger._device_append_rows({"d1":[_device_row(start)],"d2":[_device_row(start,energy_kwh=0.5)]})
+    with pytest.raises(ValueError,match="noncontiguous"):
+        ledger._device_append_rows({"d1":[_device_row(start)]})
+    ledger._device_set_enabled("d2",False)
+    with pytest.raises(ValueError,match="not_active"):
+        ledger._device_append_rows({"d2":[_device_row(start+900)]})
+    restored=mod.Ledger(None,tmp_path/"ledger.db")
+    restored._initialize()
+    assert restored._device_profile()==profile
+    assert restored._device_mix_checkpoint(profile)[0]==start+1800
+    assert [r["cursor"] for r in restored._device_configs()]==[start+900,start+900]
+    restored._device_append_rows({"d1":[_device_row(start+900)]})
+    summary=restored._device_summary("2026-12-04","2026-12-01","2026-01-01")
+    assert summary[0]["periods"]["today"]["cost"]==pytest.approx(.4)
+    assert summary[0]["periods"]["today"]["average_price"]==pytest.approx(.2)
+
+
+@pytest.mark.parametrize("granularity",["quarter","hour","day","month"])
+def test_device_chart_totals_and_priced_energy_averages(tmp_path,granularity):
+    ledger=mod.Ledger(None,tmp_path/"ledger.db")
+    ledger._initialize()
+    p=_device_test_profile()
+    start=p["start_ts"]
+    ledger._device_add(p,_device_test_config(p))
+    ledger._device_append_mix(p,[_device_mix_row(start),_device_mix_row(start+900)])
+    ledger._device_append_rows({"d1":[_device_row(start),_device_row(start+900,
+        energy_kwh=2,grid_kwh=1,solar_kwh=0,battery_kwh=1,priced_kwh=1,grid_priced_kwh=1,
+        solar_priced_kwh=0,cost=.4,grid_cost=.4,solar_cost=0)]})
+    chart=ledger._device_chart("d1",datetime.fromtimestamp(start-900,timezone.utc).isoformat(),
+        datetime.fromtimestamp(start+1800,timezone.utc).isoformat(),granularity,"Europe/Amsterdam")
+    assert len(chart["rows"])==(2 if granularity=="quarter" else 1)
+    assert chart["total"]["energy_kwh"]==pytest.approx(3)
+    assert chart["total"]["priced_kwh"]==pytest.approx(2)
+    assert chart["total"]["average_price"]==pytest.approx(.3)
+    assert chart["total"]["energy_complete"]
+    assert chart["total"]["sources_complete"]
+    assert not chart["total"]["cost_complete"]
+
+
+def test_device_summary_missing_energy_is_not_zero(tmp_path):
+    ledger=mod.Ledger(None,tmp_path/"ledger.db")
+    ledger._initialize()
+    p=_device_test_profile()
+    start=p["start_ts"]
+    ledger._device_add(p,_device_test_config(p))
+    ledger._device_append_mix(p,[_device_mix_row(start)])
+    ledger._device_append_rows({"d1":[_device_row(start,**dict.fromkeys(mod.DEVICE_COLUMNS,0.0),missing_energy=15)]})
+    data=ledger._device_summary("2026-12-04","2026-12-01","2026-01-01")[0]["periods"]["total"]
+    assert data["energy_kwh"] is None
+    assert data["cost"] is None
+    assert not data["energy_complete"]

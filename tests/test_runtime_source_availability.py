@@ -392,3 +392,42 @@ def test_chart_preserves_legacy_fields_and_exposes_ac_projection(tmp_path):
         assert chart["ac_cashflow"]["profile_id"] == "p1"
         assert chart["ac_cashflow"]["rows"][0]["net_return"] == pytest.approx(.1)
     asyncio.run(scenario())
+
+
+def test_device_tracker_recorder_batch_and_restart(tmp_path,monkeypatch):
+    runtime,states,_=_live_runtime(tmp_path)
+    tracker=runtime.devices
+    module=sys.modules[f"{RUNTIME.__package__}.device_runtime"]
+    start=1796338800
+    p={"start_ts":start,"timezone":"Europe/Amsterdam",
+       "opening_inventory":{"energy_kwh":0,"cost_basis":0,"basis_known":True}}
+    device={"id":"d1","name":"Device","energy_entity":"sensor.load","power_entity":"",
+            "start_date":"2026-12-04","start_ts":start,"enabled":True,"create_sensors":False}
+    runtime.ledger._device_add(p,device)
+    monkeypatch.setattr(tracker,"_validate_profile",lambda:None)
+    helper=ModuleType("homeassistant.helpers.recorder")
+    async def executor(func,*args):
+        return func(*args)
+    helper.get_instance=lambda hass:SimpleNamespace(async_add_executor_job=executor)
+    monkeypatch.setitem(sys.modules,"homeassistant.helpers.recorder",helper)
+    def mix(hass,profile,begin,end,inv):
+        return [{"start_ts":q,"end_ts":q+900,"slices":[[q,q+900,1,0,0,.2,.1,None]],"inventory":inv}
+                for q in range(begin,end,900)]
+    def devices(hass,profile,batch,mix_rows):
+        from _ect_source_availability_test.device_accounting import reconstruct_device
+        return {d["id"]:reconstruct_device(mix_rows,[(start,0),(start+900,1)],p["timezone"]) for d in batch}
+    monkeypatch.setattr(module,"_read_mix",mix)
+    monkeypatch.setattr(module,"_read_devices",devices)
+    async def scenario():
+        await tracker.async_load()
+        now=datetime.fromtimestamp(start+900+180,timezone.utc)
+        assert await tracker.async_update(now)
+        summary=await tracker.async_summary(now)
+        assert summary["items"][0]["periods"]["total"]["cost"]==pytest.approx(.2)
+        assert summary["items"][0]["caught_up"]
+        assert not await tracker.async_update(now)
+        second=module.DeviceTracker(runtime)
+        await second.async_load()
+        assert second.configs[0]["cursor"]==start+900
+        assert second.profile==p
+    asyncio.run(scenario())
