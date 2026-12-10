@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
@@ -106,6 +106,21 @@ async def async_setup_entry(
             registry.async_remove(entity_id)
 
     async_add_entities([EnergyCostSensor(entry, runtime, desc) for desc in enabled])
+    registered_devices = set()
+
+    @callback
+    def add_device_sensors():
+        new = []
+        for device in runtime.summary.get("devices",{}).get("items",[]):
+            if device["create_sensors"] and device["id"] not in registered_devices:
+                registered_devices.add(device["id"])
+                new.extend(TrackedDeviceSensor(entry,runtime,device,key,label,period,field,kind)
+                           for key,label,period,field,kind in DEVICE_SENSORS)
+        if new:
+            async_add_entities(new)
+
+    add_device_sensors()
+    entry.async_on_unload(runtime.async_add_listener(add_device_sensors))
 
 
 class EnergyCostSensor(SensorEntity):
@@ -261,4 +276,96 @@ class EnergyCostSensor(SensorEntity):
 
     @callback
     def _handle_update(self) -> None:
+        self.async_write_ha_state()
+
+
+# Dynamic entities have immutable device IDs; names may be customized in HA.
+# Do not mark estimated/incomplete financial totals as usable statistics.
+DEVICE_SENSORS = (
+    ("energy_today","Energy today","today","energy_kwh","energy"),
+    ("energy_month","Energy this month","month","energy_kwh","energy"),
+    ("cost_today","Cost today","today","cost","money"),
+    ("cost_month","Cost this month","month","cost","money"),
+    ("cost_year","Cost this year","year","cost","money"),
+    ("average_price_today","Average price today","today","average_price","price"),
+    ("average_price_month","Average price this month","month","average_price","price"),
+    ("grid_today","Energy from grid today","today","grid_kwh","energy"),
+    ("solar_today","Energy from solar today","today","solar_kwh","energy"),
+    ("battery_today","Energy from battery today","today","battery_kwh","energy"),
+)
+
+
+class TrackedDeviceSensor(SensorEntity):
+    """Expose the device ledger without changing legacy ECT sensor semantics."""
+    _attr_has_entity_name = True
+
+    def __init__(self,entry,runtime,device,key,label,period,field,kind):
+        self.entry,self.runtime,self.device = entry,runtime,device
+        self.period,self.field,self.kind = period,field,kind
+        self._attr_unique_id = f"{entry.entry_id}_tracked_{device['id']}_{key}"
+        self._attr_name = label
+        self._attr_icon = "mdi:cash" if kind=="money" else "mdi:flash"
+        if kind=="money":
+            self._attr_device_class = SensorDeviceClass.MONETARY
+        elif kind=="energy":
+            self._attr_device_class = SensorDeviceClass.ENERGY
+            self._attr_native_unit_of_measurement = "kWh"
+        # Period totals can be revised during backfill and reset at local
+        # midnight. No state_class prevents misleading long-term statistics.
+
+    @property
+    def device_info(self):
+        return DeviceInfo(identifiers={(DOMAIN,f"{self.entry.entry_id}_{self.device['id']}")},
+                          name=self.device["name"],manufacturer="Energy Cost Tracker",
+                          model="Tracked electrical device")
+
+    def _item(self):
+        return next((d for d in self.runtime.summary.get("devices",{}).get("items",[])
+                     if d["id"]==self.device["id"]),{})
+
+    @property
+    def native_unit_of_measurement(self):
+        if self.kind=="energy":
+            return "kWh"
+        currency=self.runtime.summary.get("currency",self.hass.config.currency)
+        return currency if self.kind=="money" else f"{currency}/kWh"
+
+    @property
+    def native_value(self):
+        item=self._item()
+        period=item.get("periods",{}).get(self.period,{})
+        complete=("energy_complete" if self.field=="energy_kwh" else
+                  "sources_complete" if self.kind=="energy" else "cost_complete")
+        if not period.get(complete) or not item.get("caught_up"):
+            return None
+        value=period.get(self.field)
+        return round(float(value),6) if value is not None else None
+
+    @property
+    def extra_state_attributes(self):
+        item=self._item()
+        period=item.get("periods",{}).get(self.period,{})
+        return {
+            "device_energy_entity":item.get("energy_entity"),
+            "tracking_start":item.get("start_date"),
+            "processed_until":datetime.fromtimestamp(item["cursor"],timezone.utc).isoformat()
+                              if item.get("cursor") is not None else None,
+            "caught_up":bool(item.get("caught_up")),
+            "tracking_enabled":bool(item.get("enabled")),
+            "energy_complete":bool(period.get("energy_complete")),
+            "sources_complete":bool(period.get("sources_complete")),
+            "cost_complete":bool(period.get("cost_complete")),
+            "known_subtotal":period.get(self.field),
+            "priced_kwh":period.get("priced_kwh"),
+            "unknown_kwh":period.get("unknown_kwh"),
+            "missing_energy_samples":period.get("missing_energy"),
+            "data_quality":"estimated",
+        }
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.async_on_remove(self.runtime.async_add_listener(self._handle_update))
+
+    @callback
+    def _handle_update(self):
         self.async_write_ha_state()

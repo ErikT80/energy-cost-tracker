@@ -105,3 +105,15 @@ def test_ac_display_charts_and_kpis_use_same_cashflow_without_legacy_fallback():
     for field in ("charge_from_solar_kwh","charge_from_grid_kwh",
                   "discharge_to_home_kwh","discharge_to_grid_kwh"):
         assert field in js
+
+
+def test_device_configuration_is_admin_only_and_chart_uses_existing_views():
+    js=(INTEGRATION/"frontend"/"energy-cost-tracker-panel.js").read_text()
+    ws=(INTEGRATION/"websocket.py").read_text()
+    assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_add_device' in ws
+    assert '@websocket_api.require_admin\n@websocket_api.async_response\nasync def websocket_set_device_enabled' in ws
+    assert 'runtime = _authorized_runtime(hass,connection,msg)' in ws
+    assert 'this.renderAssetChart("device")' in js
+    assert 'energy_cost_tracker/devices/chart' in js
+    assert 'device_grid: true' in js
+    assert 'device_savings' not in js

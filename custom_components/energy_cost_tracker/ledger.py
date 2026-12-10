@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 import sqlite3
+import zlib
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -17,10 +18,17 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 AC_FIELDS = ("charge_kwh", "discharge_kwh", "charge_cost", "discharge_value")
 AC_FLOW_FIELDS = ("charge_from_solar_kwh", "charge_from_grid_kwh",
                   "discharge_to_home_kwh", "discharge_to_grid_kwh")
+
+
+DEVICE_COLUMNS = (
+    "energy_kwh", "grid_kwh", "solar_kwh", "battery_kwh", "unknown_kwh",
+    "grid_cost", "solar_cost", "battery_cost", "cost",
+    "grid_priced_kwh", "solar_priced_kwh", "battery_priced_kwh", "priced_kwh",
+)
 
 
 class Ledger:
@@ -131,6 +139,7 @@ class Ledger:
                     )
                 self._create_cashflow_table(conn)
                 self._add_cashflow_flows(conn)
+                self._create_device_tables(conn)
                 # A genuinely fresh database already has the current table shape.
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
@@ -171,6 +180,11 @@ class Ledger:
             if version == 3:
                 self._add_cashflow_flows(conn)
                 version = 4
+                self._set_schema_version(conn, version)
+                continue
+            if version == 4:
+                self._create_device_tables(conn)
+                version = 5
                 self._set_schema_version(conn, version)
                 continue
             raise RuntimeError(
@@ -438,6 +452,189 @@ class Ledger:
 
     async def async_cashflow_summary(self, profile: dict[str, Any], today: str, month: str) -> dict[str, Any]:
         return await self._async_run(self._cashflow_summary, profile, today, month)
+
+    @staticmethod
+    def _create_device_tables(conn):
+        # Use individual statements to preserve the enclosing migration transaction.
+        conn.execute("""CREATE TABLE IF NOT EXISTS device_mix (
+            start_ts INTEGER PRIMARY KEY, end_ts INTEGER NOT NULL,
+            slices BLOB NOT NULL, inventory_json TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tracked_devices (
+            id TEXT PRIMARY KEY, config_json TEXT NOT NULL, cursor INTEGER NOT NULL
+        )""")
+        fields = ",".join(f"{key} REAL NOT NULL" for key in DEVICE_COLUMNS)
+        conn.execute("""CREATE TABLE IF NOT EXISTS device_ledger (
+            device_id TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
+            local_day TEXT NOT NULL, samples INTEGER NOT NULL, missing_energy INTEGER NOT NULL,
+            """ + fields + ", PRIMARY KEY(device_id,start_ts))")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_device_ledger_day
+            ON device_ledger(device_id,local_day)""")
+
+    def _device_profile(self):
+        raw = self._get_meta("device_mix_profile")
+        return json.loads(raw) if raw else None
+
+    def _device_configs(self):
+        with self._connection() as conn:
+            return [
+                {**json.loads(row["config_json"]), "cursor": row["cursor"]}
+                for row in conn.execute("SELECT * FROM tracked_devices ORDER BY id")
+            ]
+
+    def _device_add(self, profile, device):
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT value FROM meta WHERE key='device_mix_profile'").fetchone()
+            if existing and json.loads(existing[0]) != profile:
+                raise ValueError("device_mix_profile_changed")
+            if not existing:
+                conn.execute("INSERT INTO meta(key,value) VALUES('device_mix_profile',?)",
+                             (json.dumps(profile,sort_keys=True),))
+            for row in conn.execute("SELECT config_json FROM tracked_devices"):
+                if json.loads(row[0])["energy_entity"] == device["energy_entity"]:
+                    raise ValueError("device_duplicate_energy_meter")
+            conn.execute("INSERT INTO tracked_devices(id,config_json,cursor) VALUES(?,?,?)",
+                         (device["id"],json.dumps(device,sort_keys=True),device["start_ts"]))
+
+    def _device_set_enabled(self, device_id, enabled):
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT config_json FROM tracked_devices WHERE id=?",(device_id,)).fetchone()
+            if not row:
+                raise ValueError("device_not_found")
+            config = json.loads(row[0])
+            config["enabled"] = bool(enabled)
+            conn.execute("UPDATE tracked_devices SET config_json=? WHERE id=?",
+                         (json.dumps(config,sort_keys=True),device_id))
+
+    def _device_mix_checkpoint(self, profile):
+        with self._connection() as conn:
+            row = conn.execute("SELECT end_ts,inventory_json FROM device_mix ORDER BY start_ts DESC LIMIT 1").fetchone()
+            if row:
+                return row["end_ts"],json.loads(row["inventory_json"])
+            return profile["start_ts"],profile["opening_inventory"]
+
+    def _device_append_mix(self, profile, rows):
+        if not rows:
+            return
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            saved = conn.execute("SELECT value FROM meta WHERE key='device_mix_profile'").fetchone()
+            if not saved or json.loads(saved[0]) != profile:
+                raise ValueError("device_mix_profile_changed")
+            cursor = conn.execute("SELECT MAX(end_ts) FROM device_mix").fetchone()[0]
+            cursor = cursor if cursor is not None else profile["start_ts"]
+            for row in rows:
+                if row["start_ts"] != cursor or row["end_ts"] != cursor+900:
+                    raise ValueError("device_mix_noncontiguous")
+                conn.execute("INSERT INTO device_mix VALUES(?,?,?,?)",(
+                    row["start_ts"],row["end_ts"],
+                    zlib.compress(json.dumps(row["slices"],separators=(",",":"),allow_nan=False).encode()),
+                    json.dumps(row["inventory"],allow_nan=False),
+                ))
+                cursor = row["end_ts"]
+
+    def _device_read_mix(self, start, end):
+        with self._connection() as conn:
+            return [
+                {"start_ts":r["start_ts"],"end_ts":r["end_ts"],
+                 "slices":json.loads(zlib.decompress(r["slices"]))}
+                for r in conn.execute("SELECT * FROM device_mix WHERE start_ts>=? AND end_ts<=? ORDER BY start_ts",(start,end))
+            ]
+
+    def _device_append_rows(self, batch):
+        """Atomically append each device batch and advance its independent cursor."""
+        columns = ("start_ts","end_ts","local_day","samples","missing_energy") + DEVICE_COLUMNS
+        sql = "INSERT INTO device_ledger(device_id," + ",".join(columns) + ") VALUES(" + ",".join("?" for _ in range(len(columns)+1)) + ")"
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for device_id, rows in batch.items():
+                current = conn.execute("SELECT config_json,cursor FROM tracked_devices WHERE id=?",(device_id,)).fetchone()
+                if not current or not json.loads(current["config_json"])["enabled"]:
+                    raise ValueError("device_not_active")
+                cursor = current["cursor"]
+                for row in rows:
+                    if row["start_ts"] != cursor or row["end_ts"] != cursor+900:
+                        raise ValueError("device_noncontiguous")
+                    if not conn.execute("SELECT 1 FROM device_mix WHERE start_ts=? AND end_ts=?",(cursor,row["end_ts"])).fetchone():
+                        raise ValueError("device_mix_missing")
+                    cursor = row["end_ts"]
+                conn.executemany(sql,[(device_id,*(row[key] for key in columns)) for row in rows])
+                conn.execute("UPDATE tracked_devices SET cursor=? WHERE id=?",(cursor,device_id))
+
+    @staticmethod
+    def _device_aggregate_sql():
+        return "COUNT(*) AS intervals,COALESCE(SUM(samples),0) AS samples,COALESCE(SUM(missing_energy),0) AS missing_energy," + ",".join(
+            f"COALESCE(SUM({field}),0) AS {field}" for field in DEVICE_COLUMNS
+        )
+
+    @staticmethod
+    def _format_device_row(row):
+        data = dict(row)
+        energy = data["energy_kwh"]
+        priced = data["priced_kwh"]
+        data["energy_complete"] = bool(data["samples"]) and not data["missing_energy"]
+        data["sources_complete"] = data["energy_complete"] and data["unknown_kwh"] <= 1e-8
+        data["cost_complete"] = data["sources_complete"] and priced >= energy - 1e-8
+        data["average_price"] = data["cost"]/priced if priced > 1e-8 else None
+        for source in ("grid","solar","battery"):
+            amount = data[source+"_kwh"]
+            covered = data[source+"_priced_kwh"]
+            data[source+"_average_price"] = data[source+"_cost"]/covered if covered > 1e-8 else None
+            if amount > 1e-8 and covered <= 1e-8:
+                data[source+"_cost"] = None
+        if data["samples"] == data["missing_energy"]:
+            for key in DEVICE_COLUMNS:
+                data[key] = None
+        elif energy > 1e-8 and priced <= 1e-8:
+            data["cost"] = None
+        return data
+
+    def _device_summary(self, today, month, year):
+        aggregate = self._device_aggregate_sql()
+        result = []
+        with self._connection() as conn:
+            devices = conn.execute("SELECT * FROM tracked_devices ORDER BY id").fetchall()
+            for row in devices:
+                config = json.loads(row["config_json"])
+                periods = {}
+                for name,extra,args in (
+                    ("today"," AND local_day=?",(today,)),
+                    ("month"," AND local_day>=? AND local_day<=?",(month,today)),
+                    ("year"," AND local_day>=? AND local_day<=?",(year,today)),
+                    ("total","",()),
+                ):
+                    periods[name] = self._format_device_row(conn.execute(
+                        "SELECT "+aggregate+" FROM device_ledger WHERE device_id=?"+extra,
+                        (config["id"],*args)
+                    ).fetchone())
+                result.append({**config,"cursor":row["cursor"],"periods":periods})
+        return result
+
+    def _device_chart(self, device_id, start, end, granularity, tz_name):
+        begin,finish = self._parse_chart_dt(start),self._parse_chart_dt(end)
+        if finish <= begin:
+            raise ValueError("invalid_range")
+        selected = self._chart_granularity(begin,finish,granularity)
+        bounds = self._chart_bucket_bounds(begin,finish,selected,tz_name)
+        if len(bounds)>500:
+            raise ValueError("chart range produces too many buckets")
+        aggregate = self._device_aggregate_sql()
+        base = " FROM device_ledger WHERE device_id=? AND start_ts>=? AND end_ts<=?"
+        rows = []
+        with self._connection() as conn:
+            if not conn.execute("SELECT 1 FROM tracked_devices WHERE id=?",(device_id,)).fetchone():
+                raise ValueError("device_not_found")
+            for a,b in bounds:
+                data = self._format_device_row(conn.execute("SELECT "+aggregate+base,
+                    (device_id,a.timestamp(),b.timestamp())).fetchone())
+                if data["intervals"]:
+                    rows.append({"start":a.isoformat(),"end":b.isoformat(),**data})
+            total = self._format_device_row(conn.execute("SELECT "+aggregate+base,
+                (device_id,begin.timestamp(),finish.timestamp())).fetchone())
+        return {"device_id":device_id,"start":begin.isoformat(),"end":finish.isoformat(),
+                "granularity":selected,"timezone":tz_name,"rows":rows,"total":total}
 
     async def _async_run(self, func, *args):
         """Run one database operation while respecting the backup barrier."""

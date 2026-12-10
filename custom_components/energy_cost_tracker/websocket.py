@@ -253,6 +253,80 @@ async def websocket_configure_cashflow(hass, connection, msg) -> None:
     connection.send_result(msg["id"], runtime.summary.get("battery_cashflow"))
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/devices/add",
+    vol.Required("name"): str,
+    vol.Required("energy_entity"): str,
+    vol.Optional("power_entity",default=""): str,
+    vol.Required("start_date"): str,
+    vol.Optional("mix_start_date",default=""): str,
+    vol.Optional("opening_energy"): vol.Coerce(float),
+    vol.Optional("opening_price"): vol.Coerce(float),
+    vol.Optional("create_sensors",default=True): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_add_device(hass,connection,msg):
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"],"not_loaded","Energy Cost Tracker is not loaded")
+        return
+    try:
+        device_id = await runtime.devices.async_add(
+            msg["name"],msg["energy_entity"],msg["power_entity"],msg["start_date"],
+            msg["mix_start_date"],msg.get("opening_energy"),msg.get("opening_price"),
+            msg["create_sensors"],
+        )
+    except (ValueError,OverflowError) as err:
+        connection.send_error(msg["id"],"invalid_device",str(err))
+        return
+    await runtime.async_refresh_summary()
+    connection.send_result(msg["id"],{"device_id":device_id})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/devices/set_enabled",
+    vol.Required("device_id"): str,
+    vol.Required("enabled"): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_set_device_enabled(hass,connection,msg):
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"],"not_loaded","Energy Cost Tracker is not loaded")
+        return
+    try:
+        await runtime.devices.async_set_enabled(msg["device_id"],msg["enabled"])
+    except ValueError as err:
+        connection.send_error(msg["id"],"invalid_device",str(err))
+        return
+    await runtime.async_refresh_summary()
+    connection.send_result(msg["id"],{})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/devices/chart",
+    vol.Required("device_id"): str,
+    vol.Required("start"): str,
+    vol.Required("end"): str,
+    vol.Optional("granularity",default="auto"): vol.In(["auto","month","day","hour","quarter"]),
+})
+@websocket_api.async_response
+async def websocket_device_chart(hass,connection,msg):
+    runtime = _authorized_runtime(hass,connection,msg)
+    if runtime is None:
+        return
+    try:
+        result = await runtime.devices.async_chart(
+            msg["device_id"],msg["start"],msg["end"],msg["granularity"],hass.config.time_zone
+        )
+    except (ValueError,OverflowError) as err:
+        connection.send_error(msg["id"],"invalid_range",str(err))
+        return
+    connection.send_result(msg["id"],result)
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/battery/mark_empty"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -461,5 +535,8 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_mark_battery_empty)
     websocket_api.async_register_command(hass, websocket_initialize_battery)
     websocket_api.async_register_command(hass, websocket_configure_cashflow)
+    websocket_api.async_register_command(hass, websocket_add_device)
+    websocket_api.async_register_command(hass, websocket_set_device_enabled)
+    websocket_api.async_register_command(hass, websocket_device_chart)
     websocket_api.async_register_command(hass, websocket_access_users)
     websocket_api.async_register_command(hass, websocket_update_access)

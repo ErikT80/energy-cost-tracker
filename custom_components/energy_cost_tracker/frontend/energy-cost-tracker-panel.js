@@ -9,6 +9,12 @@ class EnergyCostTrackerPanel extends HTMLElement {
     this._loading = false;
     this._filters = { start: "", end: "", quality: "", activity: "" };
     this._chart = null;
+    this._chartRequest = 0;
+    this._deviceChart = null;
+    this._deviceId = null;
+    this._deviceDraft = null;
+    this._deviceBusy = false;
+    this._deviceStatus = "";
     this._chartRange = null;
     this._chartLoading = false;
     this._chartError = null;
@@ -39,7 +45,12 @@ class EnergyCostTrackerPanel extends HTMLElement {
       charge_from_solar_kwh: false,
       charge_from_grid_kwh: false,
       discharge_to_home_kwh: false,
-      discharge_to_grid_kwh: false
+      discharge_to_grid_kwh: false,
+      device_grid: true,
+      device_solar: true,
+      device_battery: true,
+      device_unknown: true,
+      device_cost: true
     };
     this._chartTheme = "home_assistant";
     this._investmentDraft = { pv: null, battery: null, batteryStart: null };
@@ -201,6 +212,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
   // The original ledger/API remain intact. Never fall back to internal profit
   // for any part of a chart when AC tracking is enabled.
   displayChart(kind) {
+    if (kind === "device") return this._deviceChart?.device_id === this._deviceId ? this._deviceChart : null;
     const chart = this._chart;
     if (!chart || kind === "solar" || !this.acEnabled()) return chart;
     const ac = this.acChartActive() ? chart.ac_cashflow : null;
@@ -246,6 +258,10 @@ class EnergyCostTrackerPanel extends HTMLElement {
   }
 
   chartAverageMetrics(kind) {
+    if (kind === "device") {
+      const t = this.displayChart(kind)?.total || {};
+      return `<div class="chartPeriodMetrics"><div><span>${this.tr("Gem. verbruiksprijs","Avg. consumption price")}</span><b>${this.price(t.average_price)}${t.average_price != null && !t.cost_complete ? " *" : ""}</b></div><div><span>${this.tr("Kosten in periode","Cost in period")}</span><b>${this.deviceMoney(t,"cost")}</b></div></div>`;
+    }
     const a = this.displayChart(kind)?.averages || {};
     const metrics = [];
     if (kind === "overview") {
@@ -349,24 +365,33 @@ class EnergyCostTrackerPanel extends HTMLElement {
   }
 
   async loadChart(start, end, granularity) {
-    if (!this._hass || !start || !end || this._chartLoading) return;
+    if (!this._hass || !start || !end) return;
+    const request = ++this._chartRequest;
+    const device = this._tab === "devices";
+    const id = this._deviceId;
     this._chartLoading = true;
     this._chartError = null;
+    this.render();
     try {
-      const result = await this._hass.callWS({
-        type: "energy_cost_tracker/chart",
-        start,
-        end,
-        granularity
-      });
-      this._chart = result;
-      this._chartRange = { start: result.start, end: result.end };
-      // Auto-focus is scheduled by loadChartView/tab changes. Plain data refreshes
-      // deliberately preserve the user's current horizontal scroll position.
-      this._chartNeedsInitialScroll = false;
+      if (device && !id) {
+        this._deviceChart = null;
+      } else {
+        const result = await this._hass.callWS(device ? {
+          type:"energy_cost_tracker/devices/chart",device_id:id,start,end,granularity
+        } : {type:"energy_cost_tracker/chart",start,end,granularity});
+        if (request !== this._chartRequest) return;
+        if (device) this._deviceChart = result;
+        else this._chart = result;
+        this._chartRange = {start:result.start,end:result.end};
+        this._chartNeedsInitialScroll = false;
+      }
     } catch (err) {
+      if (request !== this._chartRequest) return;
       this._chartError = String(err);
+      if (device) this._deviceChart = null;
+      else this._chart = null;
     }
+    if (request !== this._chartRequest) return;
     this._chartLoading = false;
     this.render();
   }
@@ -942,7 +967,84 @@ class EnergyCostTrackerPanel extends HTMLElement {
       ${this.renderBatteryBasisSettings()}
       ${this.renderBatteryInitialization()}
       ${this.renderCashflowSettings()}
+      ${this.renderDeviceSettings()}
     </div>`;
+  }
+
+  deviceItems() { return this._summary?.devices?.items || []; }
+
+  escDevice(value) {
+    return String(value ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+  }
+
+  renderDeviceSettings() {
+    if (!this.isAdmin()) return "";
+    const profile = this._summary?.devices?.profile;
+    const defaultDate = profile?.start_date || this._summary?.battery_cashflow?.profile?.start_date || this._summary?.config?.tracking_start_date || "";
+    if (!this._deviceDraft) this._deviceDraft = {
+      name:"",energy_entity:"",power_entity:"",start_date:defaultDate,
+      mix_start_date:defaultDate,opening_energy:"",opening_price:"",create_sensors:true
+    };
+    const d = this._deviceDraft, esc = v=>this.escDevice(v);
+    const states = this._hass?.states || {};
+    const options = units => Object.entries(states).filter(([id,s])=>id.startsWith("sensor.") && units.includes(s.attributes?.unit_of_measurement))
+      .map(([id,s])=>`<option value="${esc(id)}">${esc(s.attributes?.friendly_name || id)}</option>`).join("");
+    const list = this.deviceItems().map(item=>`<tr><td>${esc(item.name)}</td><td>${esc(item.energy_entity)}</td><td>${esc(item.start_date)}</td><td>${item.enabled ? this.tr("Actief","Active") : this.tr("Gepauzeerd","Paused")}</td><td><button data-toggle-device="${esc(item.id)}" data-enabled="${!item.enabled}" ${this._deviceBusy?"disabled":""}>${item.enabled?this.tr("Pauzeren","Pause"):this.tr("Hervatten","Resume")}</button></td></tr>`).join("");
+    return `<div class="settingsGroup"><div class="settingsTitle">${this.tr("Apparaten","Tracked devices")}</div>
+      <div class="hint">${this.tr("Kies niet-overlappende cumulatieve elektrische kWh-meters. Historie wordt lokaal vanuit Recorder gereconstrueerd. De apparaatkosten zijn een toerekening, geen extra factuurkosten.","Choose non-overlapping cumulative electrical energy meters. History is reconstructed locally from Recorder. Device costs are an allocation, not additional invoice costs.")}</div>
+      ${list?`<div class="tableWrap"><table><thead><tr><th>${this.tr("Naam","Name")}</th><th>${this.tr("Energiemeter","Energy meter")}</th><th>${this.tr("Vanaf","From")}</th><th>Status</th><th></th></tr></thead><tbody>${list}</tbody></table></div>`:""}
+      <div class="investmentFields">
+        <label><span>${this.tr("Apparaatnaam","Device name")}</span><input data-device-field="name" value="${esc(d.name)}" placeholder="Heat pump" maxlength="100"></label>
+        <label><span>${this.tr("Cumulatieve energie (kWh)","Cumulative energy (kWh)")}</span><input list="ectDeviceEnergy" data-device-field="energy_entity" value="${esc(d.energy_entity)}" placeholder="sensor.…"><datalist id="ectDeviceEnergy">${options(["Wh","kWh","MWh","GWh","J","kJ","MJ","GJ"])}</datalist></label>
+        <label><span>${this.tr("Vermogen (optioneel)","Power (optional)")}</span><input list="ectDevicePower" data-device-field="power_entity" value="${esc(d.power_entity)}" placeholder="sensor.…"><datalist id="ectDevicePower">${options(["W","kW"])}</datalist></label>
+        <label><span>${this.tr("Startdatum apparaat (00:00)","Device start date (00:00)")}</span><input type="date" data-device-field="start_date" value="${esc(d.start_date)}"></label>
+      </div>
+      ${profile ? `<div class="hint">${this.tr("Gemeenschappelijke historie vanaf","Shared history from")} ${esc(profile.start_date)}. ${this.tr("Nieuwe apparaten kunnen vanaf deze datum starten.","New devices can start from this date.")}</div>` : `<div class="investmentFields">
+        <label><span>${this.tr("Gemeenschappelijke startdatum","Shared history start date")}</span><input type="date" data-device-field="mix_start_date" value="${esc(d.mix_start_date)}"></label>
+        ${this.hasBattery()? `<label><span>${this.tr("Beginvoorraad intern (kWh, optioneel)","Opening internal stock (kWh, optional)")}</span><input type="number" step="any" min="0" data-device-field="opening_energy" value="${esc(d.opening_energy)}"></label>
+        <label><span>${this.tr("Kostprijs beginvoorraad per kWh (optioneel)","Opening stock cost per kWh (optional)")}</span><input type="number" step="any" data-device-field="opening_price" value="${esc(d.opening_price)}"></label>`:""}
+        </div><div class="hint">${this.tr("Deze startdatum en eventuele beginvoorraad gelden voor alle apparaten en worden daarna vastgelegd. Bij een batterij: gebruik alleen echte interne DC-energiemeters in de oorspronkelijke ECT-configuratie, plus AC-meters in AC cashflow. Laat beide voorraadvelden leeg als de beginvoorraad onbekend is; de basis kan herstellen bij gemeten lege batterijen.","This start date and optional opening stock apply to all devices and are then fixed. With a battery, use actual internal DC energy meters in the original ECT setup plus AC meters in AC cashflow. Leave both stock fields empty if unknown; basis can recover when batteries are observed empty.")}</div>`}
+      <label class="deviceCheck"><input type="checkbox" data-device-field="create_sensors" ${d.create_sensors?"checked":""}>${this.tr("Home Assistant-sensoren aanmaken","Create Home Assistant sensors")}</label>
+      <div class="settingsActions"><button id="addTrackedDevice" class="primaryAction" ${this._deviceBusy?"disabled":""}>${this.tr("Apparaat toevoegen","Add device")}</button><span class="settingsStatus">${esc(this._deviceStatus)}</span></div>
+    </div>`;
+  }
+
+  async saveTrackedDevice() {
+    if (!this.isAdmin() || this._deviceBusy) return;
+    const d = this._deviceDraft || {};
+    if (!d.name?.trim() || !d.energy_entity?.trim() || !d.start_date) {
+      this._deviceStatus = this.tr("Naam, energiemeter en startdatum zijn verplicht.","Name, energy meter and start date are required.");
+      this.render();return;
+    }
+    const first = !this._summary?.devices?.profile;
+    const msg = {type:"energy_cost_tracker/devices/add",name:d.name.trim(),energy_entity:d.energy_entity.trim(),
+      power_entity:d.power_entity.trim(),start_date:d.start_date,create_sensors:d.create_sensors};
+    if (first) {
+      msg.mix_start_date=d.mix_start_date || d.start_date;
+      if (d.opening_energy !== "") msg.opening_energy=Number(d.opening_energy);
+      if (d.opening_price !== "") msg.opening_price=Number(d.opening_price);
+      if (!window.confirm(this.tr("Gemeenschappelijke startdatum en eventuele beginvoorraad vastleggen?","Confirm shared start date and optional opening stock?"))) return;
+    }
+    this._deviceBusy=true;this._deviceStatus="";this.render();
+    try {
+      const result=await this._hass.callWS(msg);
+      this._deviceId=result.device_id;
+      this._deviceDraft=null;
+      this._deviceStatus=this.tr("Opgeslagen; historie wordt opgebouwd.","Saved; historical data will catch up.");
+      await this.loadSummary();
+    } catch(err) {this._deviceStatus=String(err?.message || err);}
+    this._deviceBusy=false;this.render();
+  }
+
+  async toggleTrackedDevice(id,enabled) {
+    if (!this.isAdmin() || this._deviceBusy) return;
+    this._deviceBusy=true;this.render();
+    try {
+      await this._hass.callWS({type:"energy_cost_tracker/devices/set_enabled",device_id:id,enabled});
+      await this.loadSummary();
+      this._deviceStatus="";
+    } catch(err) {this._deviceStatus=String(err?.message || err);}
+    this._deviceBusy=false;this.render();
   }
 
   renderBatteryBasisSettings() {
@@ -1191,6 +1293,15 @@ class EnergyCostTrackerPanel extends HTMLElement {
   }
 
   assetChartSeries(kind) {
+    if (kind === "device") return {
+      bars:[
+        {toggle:"device_grid",key:"grid_kwh",label:this.tr("Net","Grid"),cls:"deviceGrid"},
+        {toggle:"device_solar",key:"solar_kwh",label:this.tr("Zon","Solar"),cls:"deviceSolar"},
+        {toggle:"device_battery",key:"battery_kwh",label:this.tr("Batterij","Battery"),cls:"deviceBattery"},
+        {toggle:"device_unknown",key:"unknown_kwh",label:this.tr("Onbekend","Unknown"),cls:"deviceUnknown"}
+      ],
+      lines:[{toggle:"device_cost",key:"cost",label:this.tr("Verbruikskosten","Consumption cost"),cls:"deviceCost"}]
+    };
     if (kind === "solar") {
       return {
         bars: [
@@ -1482,8 +1593,8 @@ class EnergyCostTrackerPanel extends HTMLElement {
       const start = new Date(row.start).getTime(), end = new Date(row.end).getTime();
       return end > displayStartMs && start < displayEndMs;
     });
-    const partial = rows.reduce((n, r) => n + Number(isSolar ? !r.pv_complete : !r.battery_complete), 0);
-    const title = isSolar ? this.tr("Zonne-energie verloop", "Solar energy overview") : this.acEnabled() ? this.tr("Batterijverloop (AC)", "Battery overview (AC)") : this.tr("Batterijverloop", "Battery overview");
+    const partial = rows.reduce((n, r) => n + Number(kind === "device" ? !r.cost_complete : isSolar ? !r.pv_complete : !r.battery_complete), 0);
+    const title = kind === "device" ? this.tr("Apparaatverbruik","Device consumption") : isSolar ? this.tr("Zonne-energie verloop", "Solar energy overview") : this.acEnabled() ? this.tr("Batterijverloop (AC)", "Battery overview (AC)") : this.tr("Batterijverloop", "Battery overview");
     const header = `<div class="chartHead"><div><h2>${title}</h2><div class="sub">${this.chartViewTitle()}${partial ? ` · ⚠ ${partial} ${this.tr("onvolledige punten", "incomplete points")}` : ""}</div></div>${this.chartControls()}</div>
       <div class="chartToolbar">${this.chartViewSelector()}${this.chartAverageMetrics(kind)}</div>
       ${this.assetChartSeriesSelector(kind)}`;
@@ -1542,7 +1653,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       return {min,max,ticks:ticksForFixedDomain(min,max,targetTicks)};
     };
 
-    const primaryValues = rows.flatMap(r => barsCfg.map(item => finite(r[item.key])).filter(v => v !== null));
+    const primaryValues = kind === "device" ? rows.map(r=>barsCfg.reduce((sum,item)=>sum+(finite(r[item.key]) || 0),0)) : rows.flatMap(r => barsCfg.map(item => finite(r[item.key])).filter(v => v !== null));
     let primaryMin = Math.min(0,...(primaryValues.length?primaryValues:[0]));
     let primaryMax = Math.max(0,...(primaryValues.length?primaryValues:[0]));
     let primaryAxis = niceAxis(primaryMin,primaryMax,6,true);
@@ -1570,6 +1681,14 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const slotW=plotW/timelineBuckets, timeX=ms=>left+Math.max(0,Math.min(1,(ms-chartStartMs)/Math.max(1,chartEndMs-chartStartMs)))*plotW, rowX=r=>timeX((new Date(r.start).getTime()+new Date(r.end).getTime())/2), groupW=Math.max(5,Math.min(slotW*.72,46)), zeroY=fy(0);
     const grouped = !isSolar && this.acEnabled() && barsCfg.some(item => item.cls.startsWith("ac"));
     const bars=rows.map((r,i)=>{
+      if (kind === "device") {
+        let cumulative=0;
+        return barsCfg.map(item=>{
+          const value=finite(r[item.key]);if(value===null||value<=0)return "";
+          const y0=fy(cumulative);cumulative+=value;const y=fy(cumulative);
+          return `<rect class="chartBar ${item.cls}Bar" x="${(rowX(r)-groupW/2).toFixed(2)}" y="${y.toFixed(2)}" width="${groupW.toFixed(2)}" height="${Math.max(0,y0-y).toFixed(2)}"></rect>`;
+        }).join("");
+      }
       const items=barsCfg.map((item,index)=>({...item,index,value:finite(r[item.key])})).filter(x=>x.value!==null&&x.value!==0).sort((a,b)=>Math.abs(b.value)-Math.abs(a.value)||a.index-b.index);
       return items.map(item=>{
         const yv=fy(item.value),y=Math.min(zeroY,yv),h=Math.max(1,Math.abs(zeroY-yv));
@@ -1621,10 +1740,10 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const right = Number(svg.dataset.chartRight || (hostWidth <= 600 ? 62 : 76));
     const viewW = Number(svg.dataset.viewWidth || 1000);
     const plotW = viewW - left - right;
-    const chartStartMs = Number(svg.dataset.chartStart || new Date(this._chart.start).getTime());
-    const chartEndMs = Number(svg.dataset.chartEnd || new Date(this._chart.end).getTime());
+    const chartStartMs = Number(svg.dataset.chartStart || new Date(display.start).getTime());
+    const chartEndMs = Number(svg.dataset.chartEnd || new Date(display.end).getTime());
     const rows = display.rows.filter(row => new Date(row.end).getTime() > chartStartMs && new Date(row.start).getTime() < chartEndMs);
-    const bucketUnitMs = { month: 30.4375 * 86400000, day: 86400000, hour: 3600000, quarter: 900000 }[this._chart.granularity] || 3600000;
+    const bucketUnitMs = { month: 30.4375 * 86400000, day: 86400000, hour: 3600000, quarter: 900000 }[display.granularity] || 3600000;
     const timelineBuckets = Math.max(1, Math.round((chartEndMs - chartStartMs) / bucketUnitMs));
     const slotW = plotW / timelineBuckets;
     const timeX = ms => left + Math.max(0, Math.min(1, (ms - chartStartMs) / Math.max(1, chartEndMs - chartStartMs))) * plotW;
@@ -1669,7 +1788,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       const r = rows[i];
       const rect = svg.getBoundingClientRect();
       const context = svg.dataset.chartContext || "overview";
-      const detailRows = context === "overview" || (context === "battery" && this.acEnabled())
+      const detailRows = context === "overview" || context === "device" || (context === "battery" && this.acEnabled())
         ? []
         : (Array.isArray(this._chart?.line_rows) ? this._chart.line_rows : []);
       let detail = null;
@@ -1686,7 +1805,9 @@ class EnergyCostTrackerPanel extends HTMLElement {
       }
       const px = rowX(r);
       if (cursor) { cursor.setAttribute("x1", px); cursor.setAttribute("x2", px); cursor.setAttribute("visibility", "visible"); }
-      if (context === "solar") {
+      if (context === "device") {
+        tooltip.innerHTML = `<b>${this.chartIntervalLabel(r,display.granularity)}</b><br>${this.tr("Verbruik","Consumption")}: ${this.deviceEnergy(r,"energy_kwh")}<br>${this.tr("Kosten","Cost")}: ${this.deviceMoney(r,"cost")}<br>${this.tr("Gem. prijs","Avg. price")}: ${this.price(r.average_price)}${r.average_price!=null&&!r.cost_complete?" *":""}<br>${this.tr("Net","Grid")}: ${this.deviceEnergy(r,"grid_kwh")}<br>${this.tr("Zon","Solar")}: ${this.deviceEnergy(r,"solar_kwh")}<br>${this.tr("Batterij","Battery")}: ${this.deviceEnergy(r,"battery_kwh")}<br>${this.tr("Onbekend","Unknown")}: ${this.deviceEnergy(r,"unknown_kwh")}${!r.cost_complete?`<br>⚠ ${this.tr("Onvolledige kosten","Incomplete costs")}`:""}`;
+      } else if (context === "solar") {
         const partial = !r.pv_complete;
         tooltip.innerHTML = `<b>${this.chartIntervalLabel(r, this._chart?.granularity)}</b><br>${this.tr("PV-productie", "Solar production")}: ${this.num(r.pv_production_kwh,3)} kWh<br>${this.tr("Direct verbruik", "Direct use")}: ${this.num(r.pv_direct_kwh,3)} kWh<br>${this.tr("Teruglevering", "Grid export")}: ${this.num(r.pv_export_kwh,3)} kWh${this.showBattery() ? `<br>${this.tr("Naar batterij", "To battery")}: ${this.num(r.pv_to_battery_kwh,3)} kWh` : ""}<br>${this.tr("Zelfconsumptie", "Self-consumption")}: ${this.percent(this.solarSelfConsumption(r))}<br>${this.tr("PV-waarde", "Solar value")}: ${this.money(r.pv_value)}${partial ? `<br><span>⚠ ${this.tr("Bekend subtotaal / onvolledig", "Known subtotal / incomplete")}</span>` : ""}`;
       } else if (context === "battery") {
@@ -1808,6 +1929,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
     const hadChart = Boolean(this._chartRange);
     try {
       this._summary = await this._hass.callWS({ type: "energy_cost_tracker/summary" });
+      if (!this.deviceItems().some(d=>d.id===this._deviceId)) this._deviceId=this.deviceItems()[0]?.id || null;
       this.updateLivePricesFromHass();
       if ((this._tab === "solar" && !this.showPv()) || (this._tab === "battery" && !this.showBattery())) {
         this._tab = "overview";
@@ -1872,6 +1994,7 @@ class EnergyCostTrackerPanel extends HTMLElement {
       ["costs", this.tr("Kosten", "Costs"), true],
       ["solar", this.tr("Zonnepanelen", "Solar"), this.showPv()],
       ["battery", this.tr("Batterij", "Battery"), this.showBattery()],
+      ["devices", this.tr("Apparaten", "Devices"), true],
       ["history", this.tr("Historie", "History"), true],
       ["settings", this.tr("Instellingen", "Settings"), this.isAdmin()]
     ].filter(([, , available]) => available);
@@ -1980,6 +2103,53 @@ class EnergyCostTrackerPanel extends HTMLElement {
     return `${historicalNotice}${this.renderAssetChart("solar")}${this.kpiStrip(kpis)}${this.renderInvestmentProgress("solar")}`;
   }
 
+  deviceEnergy(row,field) {
+    return row?.[field] == null ? "—" : `${this.num(row[field],3)} kWh${!(field==="energy_kwh"?row.energy_complete:row.sources_complete)?" *":""}`;
+  }
+
+  deviceMoney(row,field) {
+    if (row?.[field] == null) return "—";
+    const source=field.replace("_cost","");
+    const complete=field==="cost" ? row.cost_complete :
+      row.sources_complete && Number(row[source+"_priced_kwh"])>=Number(row[source+"_kwh"])-1e-8;
+    return this.money(row[field])+(complete?"":" *");
+  }
+
+  renderDevices() {
+    const devices=this.deviceItems();
+    const d=devices.find(item=>item.id===this._deviceId);
+    if (!d) return `<div class="section"><h2>${this.tr("Apparaten","Devices")}</h2><p>${this.tr("Nog geen apparaten geconfigureerd.","No devices configured yet.")}</p>${this.isAdmin()?`<button id="deviceSettings">${this.tr("Apparaat toevoegen","Add device")}</button>`:""}</div>`;
+    const today=d.periods?.today || {},month=d.periods?.month || {};
+    const range=this.displayChart("device")?.total || {};
+    const status=d.enabled? d.caught_up?this.tr("Bijgewerkt t/m","Processed through"):this.tr("Historie wordt opgebouwd t/m","Catching up through"):this.tr("Gepauzeerd t/m","Paused through");
+    const error=this._summary?.devices?.error;
+    const sourceRows=[
+      ["grid",this.tr("Net","Grid"),"deviceGrid"],["solar",this.tr("Zon","Solar"),"deviceSolar"],
+      ["battery",this.tr("Batterij","Battery"),"deviceBattery"],["unknown",this.tr("Onbekend","Unknown"),"deviceUnknown"]
+    ];
+    const table=sourceRows.map(([key,label,cls])=>`<tr><td><i class="deviceSwatch ${cls}"></i>${label}</td><td>${this.deviceEnergy(range,key+"_kwh")}</td><td>${key==="unknown"?"—":this.price(range[key+"_average_price"])+(range[key+"_average_price"]!=null&&(!range.sources_complete || Number(range[key+"_priced_kwh"])<Number(range[key+"_kwh"])-1e-8)?" *":"")}</td><td>${key==="unknown"?"—":this.deviceMoney(range,key+"_cost")}</td></tr>`).join("");
+    const rank=[...devices].sort((a,b)=>{
+      const x=a.periods?.month,y=b.periods?.month;
+      const full=z=>Boolean(z.periods?.month?.cost_complete&&z.caught_up);
+      return Number(full(b))-Number(full(a)) || (y?.cost ?? -Infinity)-(x?.cost ?? -Infinity);
+    }).map(item=>`<tr><td><button data-select-device="${this.escDevice(item.id)}">${this.escDevice(item.name)}</button></td><td>${this.deviceEnergy(item.periods?.month,"energy_kwh")}</td><td>${this.deviceMoney(item.periods?.month,"cost")}${!item.caught_up?" · "+this.tr("achterstand","pending"):""}</td></tr>`).join("");
+    return `<div class="section devicePicker"><label>${this.tr("Apparaat","Device")} <select id="deviceSelect">${devices.map(item=>`<option value="${this.escDevice(item.id)}" ${item.id===d.id?"selected":""}>${this.escDevice(item.name)}${item.enabled?"":" · "+this.tr("gepauzeerd","paused")}</option>`).join("")}</select></label>${this.isAdmin()?`<button id="deviceSettings">${this.tr("Beheren","Manage")}</button>`:""}${d.power_w!=null?`<span>${this.tr("Nu","Now")} <b>${this.num(d.power_w,0)} W</b></span>`:""}</div>
+      ${this.renderAssetChart("device")}
+      <div class="section acCoverage"><span>${this.escDevice(d.start_date)} · ${status} ${this.dateTime(new Date(d.cursor*1000).toISOString())}</span>${error?`<span>⚠ ${this.escDevice(error)}</span>`:""}<span>${this.tr("Geschatte proportionele toerekening. * = onvolledig bekend subtotaal; gemiddeld tarief geldt alleen voor gewaardeerde energie.","Estimated proportional allocation. * = incomplete known subtotal; average price is for priced energy only.")}</span></div>
+      ${this.kpiStrip([
+        {label:this.tr("Verbruik in periode","Period consumption"),value:this.deviceEnergy(range,"energy_kwh")},
+        {label:this.tr("Kosten in periode","Period cost"),value:this.deviceMoney(range,"cost")},
+        {label:this.tr("Gem. verbruiksprijs","Avg. consumption price"),value:this.price(range.average_price)+(range.average_price!=null&&!range.cost_complete?" *":"")},
+        {label:this.tr("Gewaardeerde energie","Priced energy"),value:range.energy_kwh>0?this.percent((range.priced_kwh || 0)/range.energy_kwh*100):"—"}
+      ])}
+      ${this.kpiStrip([
+        {label:this.tr("Kosten vandaag","Cost today"),value:this.deviceMoney(today,"cost")},
+        {label:this.tr("Kosten deze maand","Cost this month"),value:this.deviceMoney(month,"cost")}
+      ])}
+      <div class="section"><h2>${this.tr("Energiebronnen in periode","Energy sources in period")}</h2><div class="tableWrap"><table><thead><tr><th>${this.tr("Bron","Source")}</th><th>kWh</th><th>${this.tr("Gem. prijs","Avg. price")}</th><th>${this.tr("Kosten","Cost")}</th></tr></thead><tbody>${table}</tbody></table></div></div>
+      <details class="section"><summary>${this.tr("Apparaatkosten deze maand","Device costs this month")}</summary><div class="tableWrap"><table><thead><tr><th>${this.tr("Apparaat","Device")}</th><th>${this.tr("Verbruik","Consumption")}</th><th>${this.tr("Kosten","Cost")}</th></tr></thead><tbody>${rank}</tbody></table></div></details>`;
+  }
+
   renderBattery() {
     const t=this.period("today"), m=this.period("month"), inv=this._summary?.battery_inventory || {};
     const historicalNotice = !this.hasBattery() && this.hasBatteryHistory()
@@ -2047,15 +2217,37 @@ class EnergyCostTrackerPanel extends HTMLElement {
   render() {
     if (!this.shadowRoot) return;
     if (!this.availableTabs().some(([key]) => key === this._tab)) this._tab = "overview";
-    const content = !this._summary ? `<div class="loading">${this._error || this.tr("Laden…", "Loading…")}</div>` : ({overview:()=>this.renderOverview(),costs:()=>this.renderCosts(),solar:()=>this.renderSolar(),battery:()=>this.renderBattery(),history:()=>this.renderHistory(),settings:()=>this.renderSettings()}[this._tab]());
+    const content = !this._summary ? `<div class="loading">${this._error || this.tr("Laden…", "Loading…")}</div>` : ({overview:()=>this.renderOverview(),costs:()=>this.renderCosts(),solar:()=>this.renderSolar(),battery:()=>this.renderBattery(),devices:()=>this.renderDevices(),history:()=>this.renderHistory(),settings:()=>this.renderSettings()}[this._tab]());
     this.shadowRoot.innerHTML = `<style>
       :host{display:block;box-sizing:border-box;background:var(--primary-background-color);color:var(--primary-text-color);min-height:100vh;font-family:var(--paper-font-body1_-_font-family,system-ui)}*{box-sizing:border-box}.page{max-width:1500px;margin:auto;padding:20px}.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}.head h1{font-size:26px;margin:0}.refresh{border:0;background:var(--primary-color);color:var(--text-primary-color,#fff);padding:10px 14px;border-radius:10px;cursor:pointer}.tabs{display:flex;gap:6px;overflow:auto;margin-bottom:18px}.tab{border:0;border-radius:999px;padding:9px 14px;background:var(--card-background-color);color:var(--primary-text-color);cursor:pointer;white-space:nowrap}.tab.active{background:var(--primary-color);color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.card,.section{background:var(--card-background-color);border-radius:14px;padding:16px;box-shadow:var(--ha-card-box-shadow,0 2px 6px rgba(0,0,0,.12))}.label{font-size:13px;color:var(--secondary-text-color)}.value{font-size:28px;font-weight:700;margin:6px 0}.sub,.hint{font-size:12px;color:var(--secondary-text-color)}.section{margin-top:14px}.section h2{margin:0 0 14px}.live{display:flex;flex-wrap:wrap;gap:18px}.tableWrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--divider-color);white-space:nowrap}th{color:var(--secondary-text-color);font-weight:600}.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:12px}.filters label{display:grid;gap:4px;font-size:12px;color:var(--secondary-text-color)}input,select,button{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--divider-color);background:var(--card-background-color);color:var(--primary-text-color)}.filters button{background:var(--primary-color);color:#fff;border:0}.quality{padding:3px 7px;border-radius:8px;background:var(--secondary-background-color)}.quality.exact{font-weight:600}.loading{padding:40px;text-align:center}.overviewGrid{margin-top:14px}.kpiStrip{display:grid;gap:0;padding:0;overflow:hidden}.kpiStrip.kpiCount1{grid-template-columns:1fr}.kpiStrip.kpiCount2{grid-template-columns:repeat(2,minmax(0,1fr))}.kpiStrip.kpiCount3{grid-template-columns:repeat(3,minmax(0,1fr))}.kpiStrip.kpiCount4{grid-template-columns:repeat(4,minmax(0,1fr))}.kpiItem{display:grid;align-content:center;gap:4px;min-height:92px;padding:14px 16px;border-left:1px solid var(--divider-color)}.kpiItem:first-child{border-left:0}.kpiItem span{font-size:12px;color:var(--secondary-text-color)}.kpiItem b{font-size:21px;line-height:1.15}.kpiItem small{font-size:11px;color:var(--secondary-text-color);line-height:1.25}.liveStrip{display:flex;gap:22px;align-items:center;flex-wrap:wrap;padding:11px 16px;font-size:12px;color:var(--secondary-text-color)}.liveStrip b{margin-left:5px;color:var(--primary-text-color)}.assetDetailLine{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:11px 16px;font-size:12px;color:var(--secondary-text-color)}.assetDetailLine b{font-size:14px;color:var(--primary-text-color)}.assetHistoryNotice{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:var(--secondary-background-color);color:var(--secondary-text-color);font-size:12px}.accountingAlert{display:grid;gap:5px;margin:0 0 14px;padding:11px 13px;border-radius:10px;font-size:12px}.accountingAlert.warning{background:color-mix(in srgb,var(--warning-color,#f9a825) 14%,transparent)}.accountingAlert.error{background:color-mix(in srgb,var(--error-color,#db4437) 14%,transparent)}.accountingAlert b{font-size:13px}.accountingAlert code{overflow-wrap:anywhere;white-space:normal}.chartSection{padding:16px 16px 12px}.chartHead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}.chartHead h2{margin:0 0 3px}.chartControls{display:flex;gap:6px;flex-wrap:wrap}.chartControls button{min-width:38px;border:0;background:var(--secondary-background-color);cursor:pointer}.chartControls button:disabled{opacity:.35;cursor:default}.chartControls #chartNow{padding-inline:12px}.chartToolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px}.chartViewSelector{display:flex;padding:3px;background:var(--secondary-background-color);border-radius:10px;overflow:auto}.chartViewSelector button{border:0;background:transparent;padding:7px 11px;white-space:nowrap;cursor:pointer}.chartViewSelector button.active{background:var(--primary-color);color:#fff}.chartPeriodMetrics{display:grid;grid-template-columns:repeat(2,minmax(130px,1fr));gap:6px;min-width:min(100%,330px)}.chartPeriodMetrics>div{display:grid;gap:2px;padding:6px 9px;border-radius:9px;background:var(--secondary-background-color)}.chartPeriodMetrics span,.chartPeriodMetrics small{font-size:11px;color:var(--secondary-text-color)}.chartPeriodMetrics b{font-size:13px;color:var(--primary-text-color)}.chartPeriodMetrics>small{grid-column:1/-1;text-align:right;padding-right:2px}.priceNow{display:flex;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--secondary-text-color)}.priceNow span{padding:6px 9px;border-radius:9px;background:var(--secondary-background-color)}.priceNow b{color:var(--primary-text-color)}.chartToolbarRight{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.assetNow{display:flex;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--secondary-text-color)}.assetNow span{padding:6px 9px;border-radius:9px;background:var(--secondary-background-color)}.assetNow b{color:var(--primary-text-color)}.chartSeriesSelector{display:flex;gap:7px;overflow:auto;padding:10px 0 3px;scrollbar-width:thin}.seriesToggle{display:flex;align-items:center;gap:6px;border:1px solid var(--divider-color);background:var(--card-background-color);padding:6px 9px;white-space:nowrap;cursor:pointer;font-size:12px}.seriesToggle.off{opacity:.42}.seriesToggle i{display:inline-block;width:12px;height:12px;border-radius:3px}.seriesToggle.cost i{background:var(--ect-cost)}.seriesToggle.pv i{background:var(--ect-pv)}.seriesToggle.battery i{background:var(--ect-battery)}.seriesToggle.importPrice i{height:3px;border-radius:3px;background:var(--ect-import)}.seriesToggle.exportPrice i{height:3px;border-radius:3px;background:var(--ect-export)}.seriesToggle.solarProduction i{background:var(--ect-solar-production)}.seriesToggle.solarDirect i{background:var(--ect-solar-direct)}.seriesToggle.solarExport i{background:var(--ect-solar-export)}.seriesToggle.solarBattery i{background:var(--ect-solar-battery)}.seriesToggle.solarValue i{background:var(--ect-solar-value)}.seriesToggle.solarExportPrice i{background:var(--ect-export)}.seriesToggle.batteryCharge i{background:var(--ect-battery-charge)}.seriesToggle.batteryDischarge i{background:var(--ect-battery-discharge)}.seriesToggle.batteryChargeCost i{background:var(--ect-battery-charge-cost)}.seriesToggle.batteryDischargeValue i{background:var(--ect-battery-discharge-value)}.seriesToggle.batteryProfitValue i{background:var(--ect-battery-profit)}.seriesToggle.lineToggle i{height:3px;border-radius:3px}.chartBox{position:relative;width:100%;height:390px;margin-top:4px;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;scrollbar-width:thin}.chartBox svg{display:block;touch-action:pan-x pan-y;cursor:crosshair;flex:none;user-select:none;-webkit-user-select:none}.chartGrid{stroke:var(--divider-color);stroke-width:1;vector-effect:non-scaling-stroke}.chartZero{stroke:var(--secondary-text-color);stroke-width:1.2;opacity:.7;vector-effect:non-scaling-stroke}.chartBar{vector-effect:non-scaling-stroke;opacity:.74;stroke:rgba(255,255,255,.20);stroke-width:1}.costBar{fill:var(--ect-cost)}.pvBar{fill:var(--ect-pv)}.batteryBar{fill:var(--ect-battery)}.priceLine{fill:none;stroke-width:2.2;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}.importPriceLine{stroke:var(--ect-import)}.exportPriceLine{stroke:var(--ect-export);stroke-dasharray:6 4}.solarProductionBar{fill:var(--ect-solar-production)}.solarDirectBar{fill:var(--ect-solar-direct)}.solarExportBar{fill:var(--ect-solar-export)}.solarBatteryBar{fill:var(--ect-solar-battery)}.batteryChargeBar{fill:var(--ect-battery-charge)}.batteryDischargeBar{fill:var(--ect-battery-discharge)}.solarValueLine{stroke:var(--ect-solar-value)}.solarExportPriceLine{stroke:var(--ect-export);stroke-dasharray:6 4}.batteryChargeCostLine{stroke:var(--ect-battery-charge-cost)}.batteryDischargeValueLine{stroke:var(--ect-battery-discharge-value)}.batteryProfitValueLine{stroke:var(--ect-battery-profit);stroke-dasharray:6 4}.chartYLabel,.chartXLabel,.chartPriceYLabel{fill:var(--secondary-text-color);font-size:12px}.chartAxisTitle{fill:var(--secondary-text-color);font-size:11px;font-weight:600}.chartCursor{stroke:var(--primary-text-color);stroke-width:1;opacity:.35;vector-effect:non-scaling-stroke}.chartTooltip{position:absolute;z-index:2;min-width:190px;padding:9px 10px;border-radius:9px;background:var(--card-background-color);box-shadow:0 3px 14px rgba(0,0,0,.35);font-size:12px;pointer-events:none;line-height:1.5;border:1px solid var(--divider-color)}.chartTooltip span{color:var(--warning-color,#f9a825)}.chartEmpty{height:220px;display:grid;place-items:center;color:var(--secondary-text-color)}.chartHint{margin:4px 0 0}.invoiceSection{max-width:920px}.invoiceHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}.invoiceHead h2{margin:0 0 4px}.invoiceBadge{display:inline-block;margin-left:7px;padding:2px 7px;border-radius:999px;background:var(--primary-color);color:#fff;font-size:11px;vertical-align:1px}.invoiceControls{display:flex;gap:6px}.invoiceControls button{min-width:40px;border:0;background:var(--secondary-background-color);cursor:pointer}.invoiceControls button:disabled{opacity:.35;cursor:default}.invoiceViewSelector{display:inline-flex;margin-top:14px;padding:3px;border-radius:10px;background:var(--secondary-background-color)}.invoiceViewSelector button{border:0;background:transparent;cursor:pointer}.invoiceViewSelector button.active{background:var(--primary-color);color:#fff}.invoiceBreakdown{margin-top:16px;border-top:1px solid var(--divider-color)}.invoiceGroupTitle{padding:18px 0 7px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--secondary-text-color)}.invoiceLine{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:10px 0;border-bottom:1px solid var(--divider-color)}.invoiceLine>div{display:grid;gap:3px}.invoiceLine span,.invoiceLine>div span{font-size:12px;color:var(--secondary-text-color)}.invoiceLine strong{font-size:15px;text-align:right}.invoiceSubtotal{border-top:1px solid var(--divider-color);margin-top:2px}.invoiceTotal{padding:15px 0;border-top:2px solid var(--divider-color);border-bottom:0}.invoiceTotal span{font-size:15px;font-weight:700;color:var(--primary-text-color)}.invoiceTotal strong{font-size:22px}.invoiceWarning{margin-top:12px;padding:10px 12px;border-radius:9px;background:color-mix(in srgb,var(--warning-color,#f9a825) 14%,transparent);font-size:12px}.invoiceMeta{margin-top:10px;font-size:12px;color:var(--secondary-text-color)}.invoiceLoading{padding:36px;text-align:center;color:var(--secondary-text-color)}.invoiceNoData{margin-top:16px;padding:22px;border-radius:10px;background:var(--secondary-background-color);text-align:center;color:var(--secondary-text-color)}.invoiceMonths{max-width:1100px}.invoiceMonthRow{cursor:pointer}.invoiceMonthRow:hover{background:var(--secondary-background-color)}.invoiceMonthRow.empty{opacity:.55}.invoiceMonthRow small{display:block;margin-top:3px;color:var(--secondary-text-color)}.periodOverview summary{cursor:pointer;font-weight:600}.periodOverview[open] summary{margin-bottom:12px}.settingsSection{max-width:900px}.settingsGroup{margin-top:4px}.themeSettings{margin-top:24px;padding-top:20px;border-top:1px solid var(--divider-color)}.accessSettings{margin-top:4px}.accessUsers{display:grid;gap:7px;margin-top:12px}.accessUser{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:var(--secondary-background-color)}.accessUser.inactive{opacity:.55}.accessUserMain{display:flex;align-items:center;gap:9px}.accessUserMain input{margin:0}.accessBadges{display:flex;gap:6px;flex-wrap:wrap}.accessBadge{font-size:11px;padding:3px 7px;border-radius:999px;background:var(--primary-color);color:#fff}.accessBadge.muted{background:var(--divider-color);color:var(--primary-text-color)}.settingsTitle{font-size:14px;font-weight:600;margin-bottom:10px}.themeGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.themeOption{display:grid;gap:10px;text-align:left;padding:12px;border:1px solid var(--divider-color);background:var(--secondary-background-color);cursor:pointer}.themeOption.active{border:2px solid var(--primary-color);padding:11px}.themeSwatches{display:grid;grid-template-columns:repeat(5,1fr);height:26px;border-radius:7px;overflow:hidden}.themeSwatches i{display:block}.investmentSettings{margin-top:24px;padding-top:20px;border-top:1px solid var(--divider-color)}.fixedCostSettings{margin-top:24px;padding-top:20px;border-top:1px solid var(--divider-color)}.batteryBasisSettings{margin-top:24px;padding-top:20px;border-top:1px solid var(--divider-color)}.investmentFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.fixedCostFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:14px}.fixedCostFields label{display:grid;gap:6px;font-size:13px;color:var(--secondary-text-color)}.fixedCostBase{display:grid;gap:5px;margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--secondary-background-color);font-size:12px}.fixedCostBase span{color:var(--secondary-text-color)}.fixedCostTable{margin-top:12px}.fixedCostActions{display:flex;gap:6px}.fixedCostActions button{padding:6px 8px;font-size:12px}.investmentFields label{display:grid;gap:6px;font-size:13px;color:var(--secondary-text-color)}.investmentFields input{width:100%;color:var(--primary-text-color)}.settingsActions{display:flex;align-items:center;gap:12px;margin-top:12px}.primaryAction{border:0;background:var(--primary-color);color:#fff;cursor:pointer}.primaryAction:disabled{opacity:.55;cursor:default}.warningAction{border:0;background:var(--warning-color,#f9a825);color:var(--text-primary-color,#fff);cursor:pointer}.warningAction:disabled{opacity:.55;cursor:default}.settingsStatus{font-size:12px;color:var(--secondary-text-color)}.investmentProgress{max-width:900px;padding:13px 16px}.investmentCompact{display:flex;align-items:end;justify-content:space-between;gap:16px}.investmentCompact>div{display:grid;gap:3px}.investmentCompact span{font-size:12px;color:var(--secondary-text-color)}.investmentCompact b{font-size:15px}.investmentCompact strong{font-size:18px}.investmentBar{height:10px;margin-top:14px;border-radius:999px;overflow:hidden;background:var(--secondary-background-color)}.investmentBar i{display:block;height:100%;border-radius:inherit;background:var(--primary-color)}.investmentProgress .hint{margin-top:7px}@media(max-width:600px){.page{padding:12px}.kpiStrip,.kpiStrip.kpiCount1,.kpiStrip.kpiCount2,.kpiStrip.kpiCount3,.kpiStrip.kpiCount4{grid-template-columns:repeat(2,minmax(0,1fr))}.kpiItem{min-height:78px;padding:11px 12px;border-left:1px solid var(--divider-color);border-top:1px solid var(--divider-color)}.kpiItem:nth-child(-n+2){border-top:0}.kpiItem:nth-child(odd){border-left:0}.kpiStrip.kpiCount1 .kpiItem,.kpiStrip.kpiCount3 .kpiItem:last-child{grid-column:1/-1}.kpiItem b{font-size:18px}.chartPeriodMetrics{width:100%;min-width:0}.chartPeriodMetrics>div{padding:7px 9px}.assetDetailLine{gap:8px 14px}.investmentCompact{align-items:flex-start}.investmentCompact strong{font-size:16px}.page{padding:12px}.head h1{font-size:22px}.value{font-size:23px}.chartBox{height:350px}.chartSection{padding:14px 10px 10px}.chartHead{gap:8px}.chartControls{width:100%}.chartControls button{flex:1}.chartToolbar{align-items:stretch}.chartViewSelector{width:100%}.chartViewSelector button{flex:1}.priceNow{width:100%}.priceNow span{flex:1;min-width:145px}.chartToolbarRight{width:100%}.assetNow{width:100%}.chartYLabel,.chartXLabel,.chartPriceYLabel{font-size:13px}.chartSeriesSelector{margin-inline:-2px}.settingsActions{align-items:flex-start;flex-direction:column}.primaryAction{width:100%}.invoiceSection{padding:14px}.invoiceControls{width:100%}.invoiceControls button{flex:1}.invoiceViewSelector{display:flex;width:100%}.invoiceViewSelector button{flex:1}.invoiceLine{gap:10px}.invoiceTotal strong{font-size:19px}}
       .acSolarBar{fill:var(--ect-solar-production)}.acGridInBar{fill:var(--ect-import)}.acHomeBar{fill:var(--ect-solar-direct)}.acGridOutBar{fill:var(--ect-export)}
       .seriesToggle.acSolar i{background:var(--ect-solar-production)}.seriesToggle.acGridIn i{background:var(--ect-import)}.seriesToggle.acHome i{background:var(--ect-solar-direct)}.seriesToggle.acGridOut i{background:var(--ect-export)}
       .acCoverage{display:flex;flex-direction:column;gap:6px;color:var(--secondary-text-color);font-size:13px}.acDailyTable{overflow-x:auto;max-width:100%}.acDailyTable th,.acDailyTable td{white-space:nowrap}.acDailyTable table{min-width:560px}.acDaily summary{cursor:pointer}
       @media(max-width:600px){.acDailyTable table{min-width:0;width:100%;display:block}.acDailyTable thead{display:none}.acDailyTable tbody{display:grid;gap:8px}.acDailyTable tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:8px;border-bottom:1px solid var(--divider-color)}.acDailyTable td{display:block;white-space:normal;text-align:left!important;padding:4px;overflow-wrap:anywhere}.acDailyTable td:first-child{grid-column:1/-1;font-weight:600}.acDailyTable td:before{content:attr(data-label);display:block;color:var(--secondary-text-color);font-size:11px}}
+      .devicePicker{display:flex;flex-wrap:wrap;align-items:center;gap:12px}.devicePicker select{max-width:100%}.deviceCheck{display:flex;gap:8px;align-items:center;margin-top:12px}
+      .deviceGridBar{fill:var(--ect-import)}.deviceSolarBar{fill:var(--ect-solar-production)}.deviceBatteryBar{fill:var(--ect-battery-discharge)}.deviceUnknownBar{fill:var(--secondary-text-color);opacity:.55}.deviceCostLine{stroke:var(--ect-cost)}
+      .seriesToggle.deviceGrid i,.deviceSwatch.deviceGrid{background:var(--ect-import)}.seriesToggle.deviceSolar i,.deviceSwatch.deviceSolar{background:var(--ect-solar-production)}.seriesToggle.deviceBattery i,.deviceSwatch.deviceBattery{background:var(--ect-battery-discharge)}.seriesToggle.deviceUnknown i,.deviceSwatch.deviceUnknown{background:var(--secondary-text-color)}.seriesToggle.deviceCost i{background:var(--ect-cost)}.deviceSwatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:8px}
     </style><div class="page" style="${this.chartThemeStyle()}"><div class="head"><h1>Energy Cost Tracker</h1><button class="refresh" id="refresh">${this.tr("Vernieuwen", "Refresh")}</button></div>${this.accountingStatusBanner()}<div class="tabs">${this.availableTabs().map(([k,l])=>`<button class="tab ${this._tab===k?"active":""}" data-tab="${k}">${l}</button>`).join("")}</div>${content}</div>`;
-    this.shadowRoot.querySelectorAll("[data-tab]").forEach(el=>el.addEventListener("click",()=>{this._tab=el.dataset.tab;if(["overview","solar","battery"].includes(this._tab))this.scheduleChartAutoFocus();this.render();if(this._tab==="history"&&!this._history)this.loadHistory();if(this._tab==="costs"&&!this._invoice)this.loadInvoice(this._invoiceView);if(this._tab==="settings"&&this.isAdmin()&&this._accessUsers===null)this.loadPanelAccess();}));
+    this.shadowRoot.querySelectorAll("[data-tab]").forEach(el=>el.addEventListener("click",()=>{
+      this._tab=el.dataset.tab;
+      if(["overview","solar","battery","devices"].includes(this._tab)){
+        this.scheduleChartAutoFocus();
+        this.loadChartView(this._chartView,this._chartAnchor);
+      } else {
+        this.render();
+      }
+      if(this._tab==="history"&&!this._history)this.loadHistory();
+      if(this._tab==="costs"&&!this._invoice)this.loadInvoice(this._invoiceView);
+      if(this._tab==="settings"&&this.isAdmin()&&this._accessUsers===null)this.loadPanelAccess();
+    }));
+    this.shadowRoot.querySelector("#deviceSettings")?.addEventListener("click",()=>{this._tab="settings";this.render();});
+    this.shadowRoot.querySelector("#deviceSelect")?.addEventListener("change",ev=>{this._deviceId=ev.target.value;this.loadChartView(this._chartView,this._chartAnchor);});
+    this.shadowRoot.querySelectorAll("[data-select-device]").forEach(el=>el.addEventListener("click",()=>{this._deviceId=el.dataset.selectDevice;this.loadChartView(this._chartView,this._chartAnchor);}));
+    this.shadowRoot.querySelectorAll("[data-device-field]").forEach(el=>el.addEventListener("input",()=>{
+      this._deviceDraft[el.dataset.deviceField]=el.type==="checkbox"?el.checked:el.value;
+    }));
+    this.shadowRoot.querySelector("#addTrackedDevice")?.addEventListener("click",()=>this.saveTrackedDevice());
+    this.shadowRoot.querySelectorAll("[data-toggle-device]").forEach(el=>el.addEventListener("click",()=>this.toggleTrackedDevice(el.dataset.toggleDevice,el.dataset.enabled==="true")));
     this.shadowRoot.querySelector("#refresh")?.addEventListener("click",()=>this.loadSummary());
     this.shadowRoot.querySelector("#search")?.addEventListener("click",()=>this.loadHistory());
     this.shadowRoot.querySelectorAll("[data-invoice-view]").forEach(el => el.addEventListener("click", () => { if (el.dataset.invoiceView !== this._invoiceView) this.loadInvoice(el.dataset.invoiceView); }));
